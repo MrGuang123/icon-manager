@@ -1,0 +1,198 @@
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import type { AppEntry } from "./types/models";
+import { readSelectionError, type SelectionError } from "./selection";
+
+export type AppMetadata = {
+  path: string;
+  name: string;
+  bundleId: string | null;
+};
+
+export type IconDraft = {
+  existingId?: string;
+  sourcePath?: string;
+  name: string;
+};
+
+export type IconPreview = {
+  iconId: string;
+  name: string;
+  previewDataUrl: string;
+};
+
+export function listManagedApps(): Promise<AppEntry[]> {
+  return invoke<AppEntry[]>("list_managed_apps");
+}
+
+export function describeManagedApp(path: string): Promise<AppMetadata> {
+  return invoke<AppMetadata>("describe_managed_app", { path });
+}
+
+export function createManagedApp(appPath: string, icons: IconDraft[]): Promise<AppEntry> {
+  return invoke<AppEntry>("create_managed_app", { appPath, icons });
+}
+
+export function updateManagedApp(id: string, appPath: string, icons: IconDraft[]): Promise<AppEntry> {
+  return invoke<AppEntry>("update_managed_app", { id, appPath, icons });
+}
+
+export function deleteManagedApp(id: string): Promise<void> {
+  return invoke<void>("delete_managed_app", { id });
+}
+
+export function managedIconPreview(iconId: string): Promise<IconPreview> {
+  return invoke<IconPreview>("managed_icon_preview", { iconId });
+}
+
+export function managedAppSystemIcon(appId: string): Promise<string> {
+  return invoke<string>("managed_app_system_icon", { appId });
+}
+
+export function selectManagedIcon(appId: string, iconId: string): Promise<AppEntry> {
+  return invoke<AppEntry>("select_managed_icon", { appId, iconId });
+}
+
+export function addManagedIcon(appId: string, sourcePath: string, name: string): Promise<AppEntry> {
+  return invoke<AppEntry>("add_managed_icon", { appId, sourcePath, name });
+}
+
+export function applyManagedIcon(appId: string): Promise<{ success: boolean; code: string; message: string }> {
+  return invoke("apply_managed_icon", { appId });
+}
+
+export function restoreManagedIcon(appId: string): Promise<{ success: boolean; code: string; message: string }> {
+  return invoke("restore_managed_icon", { appId });
+}
+
+export type BatchItemResult = {
+  appId: string;
+  appName: string;
+  status: "success" | "failed" | "skipped" | string;
+  code: string;
+  message: string;
+};
+
+export type BatchApplyResult = {
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  items: BatchItemResult[];
+};
+
+export type BatchProgress = {
+  completed: number;
+  total: number;
+  appName: string;
+  status: string;
+};
+
+export function applyAllManagedIcons(): Promise<BatchApplyResult> {
+  return invoke<BatchApplyResult>("apply_all_managed_icons");
+}
+
+export type BuiltinIconPreview = {
+  name: string;
+  format: string;
+  previewDataUrl: string;
+};
+
+export function listBuiltinIcons(bundleId: string): Promise<BuiltinIconPreview[]> {
+  return invoke<BuiltinIconPreview[]>("list_builtin_icons", { bundleId });
+}
+
+export type ManagedPng = {
+  path: string;
+  previewDataUrl: string;
+  name: string;
+};
+
+function trackFileDialog<T>(work: () => Promise<T>): Promise<T> {
+  window.dispatchEvent(new CustomEvent("icon-manager-file-dialog", { detail: 1 }));
+  return work().finally(() => {
+    window.dispatchEvent(new CustomEvent("icon-manager-file-dialog", { detail: -1 }));
+  });
+}
+
+export async function pickManagedApp(): Promise<AppMetadata | null> {
+  return trackFileDialog(async () => {
+  const selected = await open({
+    title: "选择应用程序",
+    multiple: false,
+    directory: false,
+    canCreateDirectories: false,
+    defaultPath: "/Applications",
+    filters: [{ name: "应用程序", extensions: ["app"] }],
+  });
+  if (typeof selected !== "string") {
+    return null;
+  }
+  return describeManagedApp(selected);
+  });
+}
+
+export function inspectManagedPng(path: string): Promise<ManagedPng> {
+  return inspectPngPath(path);
+}
+
+async function inspectPngPath(path: string): Promise<ManagedPng> {
+  const inspected = await invoke<{ fileName: string; previewDataUrl: string }>("inspect_icon", {
+    path,
+  });
+  return {
+    path,
+    previewDataUrl: inspected.previewDataUrl,
+    name: iconNameFromFile(inspected.fileName),
+  };
+}
+
+export async function pickManagedPng(): Promise<ManagedPng | null> {
+  return trackFileDialog(async () => {
+  const selected = await open({
+    title: "选择图标",
+    multiple: false,
+    directory: false,
+    canCreateDirectories: false,
+    filters: [{ name: "图标", extensions: ["png", "icns"] }],
+  });
+  if (typeof selected !== "string") {
+    return null;
+  }
+  return inspectPngPath(selected);
+  });
+}
+
+export async function pickManagedPngs(): Promise<ManagedPng[]> {
+  return trackFileDialog(async () => {
+  const selected = await open({
+    title: "选择图标",
+    multiple: true,
+    directory: false,
+    canCreateDirectories: false,
+    filters: [{ name: "图标", extensions: ["png", "icns"] }],
+  });
+  if (selected === null) {
+    return [];
+  }
+  const paths = Array.isArray(selected) ? selected : [selected];
+  const inspected: ManagedPng[] = [];
+  for (const path of paths) {
+    inspected.push(await inspectPngPath(path));
+  }
+  return inspected;
+  });
+}
+
+export function pngNameFromFile(fileName: string): string {
+  return iconNameFromFile(fileName);
+}
+
+export function iconNameFromFile(fileName: string): string {
+  const stem = fileName.replace(/\.(png|icns)$/i, "").trim();
+  return stem || "图标";
+}
+
+export function catalogError(error: unknown): SelectionError {
+  return readSelectionError(error);
+}
