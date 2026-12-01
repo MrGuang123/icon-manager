@@ -32,5 +32,6 @@ src-tauri/.cargo/
 
 # Local pnpm store and generated preview artifacts
 .pnpm-store/
+/work/
 docs/builtin-icons-comparison.html
 docs/icon-frame-options.html
