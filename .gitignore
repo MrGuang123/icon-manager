@@ -25,3 +25,12 @@ src-tauri/.cargo/
 *.njsproj
 *.sln
 *.sw?
+
+# Local signing keys (never commit)
+*.key
+*.key.pub
+
+# Local pnpm store and generated preview artifacts
+.pnpm-store/
+docs/builtin-icons-comparison.html
+docs/icon-frame-options.html

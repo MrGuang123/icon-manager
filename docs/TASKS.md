@@ -991,21 +991,21 @@ POC 可以接收用户本次通过文件选择器选择的目标路径，但必�
 
 # 5. 任务执行状态
 
-当前阶段：`Phase 3 — 自有程序坞。Phase 2 待验收事项保留。`
+当前阶段：`Phase 5 — 第 1～5 轮全部实现、全量核查与 v1.0.0 打包已完成，待用户在真实 macOS 完成 P5-05 实机与发版验收。`
 
-当前任务：`第 6 轮 P3-17 测试包已按悬浮球实机反馈重新生成，待用户再验收。详见 docs/TASKS-PHASE3.md。`
+当前任务：`P5-05 已完成公钥接入、全量检查与 v1.0.0 安装包构建核查，等待用户配置 GitHub Secret TAURI_SIGNING_PRIVATE_KEY 并实机验收。`
 
-下一步任务：`等待 P3-17 人工验收。确认前不重复打包，也不宣布第三阶段完成。`
+下一步任务：`用户安装验收 Icon Manager_1.0.0_aarch64.dmg、配置 GitHub Secret 并推送 Tag 触发 Release；确认通过后更新 P5-05 为最终验收完成。`
 
 阶段一门禁：`通过。权限受限失败场景按用户决定延后。`
 
 阶段二门禁：`未通过`
 
-最后完成任务：`M1-10`
+最后完成任务：`P5-04（P5-01、P5-02、P5-04 已完成；P5-03 与 P5-05 已完成实现、检查与打包，待用户实机最终验收）`
 
-待验收事项：`Phase 2 的内置图标自动加入及 ICNS 应用效果待确认。Phase 3 使用 Icon Manager P3-17.app 按第 9 节做完整人工验收，包括横条交互、悬浮球圆环、空间可见性和权限提示。`
+待验收事项：`Phase 2 的内置图标自动加入及 ICNS 应用效果待确认（Gate 2 独立保留）。Phase 3（v1.4）已于 2026-11-27 验收通过。Phase 4（P4-01～P4-07）已于 2026-11-30 验收通过。Phase 5 的 v1.0.0 .dmg 安装、旧数据迁移、Gatekeeper 行为与 GitHub Releases 端到端检查更新/热升级待用户在实机最终验收。`
 
-最近测试结果：`2026-11-23 阴阳球改为绕 Z 轴旋转。P3-17 测试包已重新生成，codesign --verify --deep --strict 通过，未公证，图形界面未打开。`
+最近测试结果：`2026-12-01 P5-05 全量检查与 v1.0.0 打包核查通过：已填入 Ed25519 公钥（92F6B9737CC57F76）并加固 .gitignore；tsc --noEmit、vite build（53 modules）、4 组前端单测、cargo test --offline --lib（65 passed, 0 failed）、cargo clippy --offline --lib（0 新增警告）均通过；Icon Manager_1.0.0_aarch64.dmg（9.56 MiB）与 Icon Manager.app（11.21 MiB）ad hoc 签名校验、plutil、ICNS 与 74 PNG 一致性均通过；仓库源码无禁止字符串，二进制除 tauri-plugin-updater 官方自带自替换调用外无 Dock/提权禁止词。详见 docs/TASKS-PHASE5.md。`
 
 **任务状态维护规则：**
 

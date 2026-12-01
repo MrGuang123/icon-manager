@@ -1,7 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::storage::StoreError;
+use crate::catalog::SELF_BUNDLE_ID;
+use crate::error::{AppError, ErrorCode};
 
 /// Bundle identifiers verified from the installed apps on this machine.
 const BUNDLE_DIRECTORIES: &[(&str, &str)] = &[
@@ -13,6 +14,8 @@ const BUNDLE_DIRECTORIES: &[(&str, &str)] = &[
     ("com.todesktop.230313mzl4w4u92", "cursor"),
     ("com.googlecode.iterm2", "iterm2"),
     ("net.kovidgoyal.kitty", "kitty"),
+    ("com.google.antigravity", "antigravity"),
+    (SELF_BUNDLE_ID, "icon-manager"),
 ];
 
 pub(crate) struct BuiltinFile {
@@ -21,7 +24,7 @@ pub(crate) struct BuiltinFile {
     pub format: &'static str,
 }
 
-pub(crate) fn matching_icons(root: &Path, bundle_id: &str) -> Result<Vec<BuiltinFile>, StoreError> {
+pub(crate) fn matching_icons(root: &Path, bundle_id: &str) -> Result<Vec<BuiltinFile>, AppError> {
     let Some(directory_name) = BUNDLE_DIRECTORIES
         .iter()
         .find(|(bundle, _)| *bundle == bundle_id)
@@ -31,26 +34,26 @@ pub(crate) fn matching_icons(root: &Path, bundle_id: &str) -> Result<Vec<Builtin
     };
     let root = root
         .canonicalize()
-        .map_err(|_| StoreError::new("INVALID_IMAGE", "内置图标目录无效。"))?;
+        .map_err(|_| AppError::new(ErrorCode::InvalidImage, "内置图标目录无效。"))?;
     let directory = root.join(directory_name);
     if !directory.exists() {
         return Ok(Vec::new());
     }
     let directory = directory
         .canonicalize()
-        .map_err(|_| StoreError::new("INVALID_IMAGE", "内置图标目录无效。"))?;
+        .map_err(|_| AppError::new(ErrorCode::InvalidImage, "内置图标目录无效。"))?;
     if !directory.starts_with(&root) {
-        return Err(StoreError::new("INVALID_IMAGE", "内置图标目录无效。"));
+        return Err(AppError::new(ErrorCode::InvalidImage, "内置图标目录无效。"));
     }
 
     let mut files = Vec::new();
     for entry in fs::read_dir(&directory)
-        .map_err(|_| StoreError::new("INVALID_IMAGE", "无法读取内置图标。"))?
+        .map_err(|_| AppError::new(ErrorCode::InvalidImage, "无法读取内置图标。"))?
     {
-        let entry = entry.map_err(|_| StoreError::new("INVALID_IMAGE", "无法读取内置图标。"))?;
+        let entry = entry.map_err(|_| AppError::new(ErrorCode::InvalidImage, "无法读取内置图标。"))?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)
-            .map_err(|_| StoreError::new("INVALID_IMAGE", "无法读取内置图标。"))?;
+            .map_err(|_| AppError::new(ErrorCode::InvalidImage, "无法读取内置图标。"))?;
         if !metadata.file_type().is_file() {
             continue;
         }
@@ -65,9 +68,9 @@ pub(crate) fn matching_icons(root: &Path, bundle_id: &str) -> Result<Vec<Builtin
         };
         let canonical = path
             .canonicalize()
-            .map_err(|_| StoreError::new("INVALID_IMAGE", "无法读取内置图标。"))?;
+            .map_err(|_| AppError::new(ErrorCode::InvalidImage, "无法读取内置图标。"))?;
         if !canonical.starts_with(&directory) {
-            return Err(StoreError::new("INVALID_IMAGE", "内置图标路径无效。"));
+            return Err(AppError::new(ErrorCode::InvalidImage, "内置图标路径无效。"));
         }
         files.push(BuiltinFile {
             name: display_name(file_name),
@@ -138,6 +141,37 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(matching_icons(&root, "com.openai.codex").unwrap().len(), 1);
+        fs::create_dir_all(root.join("antigravity")).unwrap();
+        fs::write(root.join("antigravity").join("ag.png"), b"png").unwrap();
+        assert_eq!(
+            matching_icons(&root, "com.google.antigravity")
+                .unwrap()
+                .len(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bundled_resources_match_every_registered_app_with_expected_pngs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/builtin-icons");
+        for (bundle_id, _) in BUNDLE_DIRECTORIES {
+            let matched = matching_icons(&root, bundle_id).unwrap();
+            let expected = if *bundle_id == SELF_BUNDLE_ID {
+                11
+            } else {
+                7
+            };
+            assert_eq!(
+                matched.len(),
+                expected,
+                "expected {expected} builtin icons for {bundle_id}, got {}",
+                matched.len()
+            );
+            assert!(
+                matched.iter().all(|file| file.format == "png"),
+                "expected all builtin icons for {bundle_id} to be PNG"
+            );
+        }
     }
 }

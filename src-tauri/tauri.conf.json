@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Icon Manager",
-  "version": "0.1.0",
-  "identifier": "com.iconmanager.app",
+  "version": "1.0.0",
+  "identifier": "com.iconmanager.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -32,8 +32,17 @@
       "csp": null
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDkyRjZCOTczN0NDNTdGNzYKUldSMmY4VjhjN24ya3NJRUpoL0JZMHZpbVg2TmJ1eUN0UWJka25pVUE1T2NlajNSOUFjZFpXZjMK",
+      "endpoints": [
+        "https://github.com/MrGuang123/icon-manager/releases/latest/download/latest.json"
+      ]
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "resources": [
       "resources/builtin-icons/"

@@ -21,16 +21,18 @@
 
 | 现有目录 | 目标应用 | 素材数量 |
 | --- | --- | --- |
-| `GPT` | ChatGPT | 5 PNG |
-| `claude` | Claude 桌面应用 | 5 PNG |
-| `dsh` | DeepSeek Harness | 3 PNG、1 ICNS |
-| `herdr图标` | Herdr | 4 PNG |
-| `微信` | WeChat / 微信 | 1 PNG |
-| `cursor` | Cursor | 2 PNG |
-| `iterm2` | iTerm2 | 5 PNG |
-| `kitty` | Kitty | 1 PNG、4 ICNS |
+| `GPT` | ChatGPT / Codex | 7 PNG |
+| `claude` | Claude 桌面应用 | 7 PNG |
+| `dsh` | DeepSeek Harness | 7 PNG |
+| `herdr图标` | Herdr | 7 PNG |
+| `微信` | WeChat / 微信 | 7 PNG |
+| `cursor` | Cursor | 7 PNG |
+| `iterm2` | iTerm2 | 7 PNG |
+| `kitty` | Kitty | 7 PNG |
+| `antigravity` | Antigravity | 7 PNG |
+| `icon-manager` | Icon Manager（自身） | 11 PNG（方案 4：方标核心 + 双向星轨环，已全部入库并替换默认包图标） |
 
-上述目录用途已由用户确认。2026-11-17 从本机 `/Applications` 读到并用于自动匹配的 Bundle Identifier 是：
+上述目录用途已由用户确认。从本机 `/Applications` 读到并用于自动匹配的 Bundle Identifier 是（2026-11-25 补充核实 `Antigravity.app`，并新增 Icon Manager 自身内置目录）：
 
 | 目录 | Bundle Identifier |
 | --- | --- |
@@ -42,6 +44,13 @@
 | `cursor` | `com.todesktop.230313mzl4w4u92` |
 | `iterm2` | `com.googlecode.iterm2` |
 | `kitty` | `net.kovidgoyal.kitty` |
+| `antigravity` | `com.google.antigravity` |
+| `icon-manager` | `com.iconmanager.desktop`（已注册于 `builtin.rs`；`src-tauri/icons/` 默认应用包图标已由 `奢华黑金换标星环.png` 重新生成） |
+
+`icon-manager` 已入库套系（11 张，1024×1024 RGBA 透明背景 macOS 圆角方标 PNG，统一采用**方案 4：方标核心 + 双向星轨环**）：
+
+- 对齐现有 7 种统一风格：`奢华黑金换标星环.png`（同时作为默认应用包图标）、`水墨阴阳换标星环.png`、`五行流彩换标星环.png`、`五行流转换标星环.png`、`鎏金祥云换标星环.png`、`墨绿翡翠换标星环.png`、`东京夜色换标星环.png`。
+- 额外补充 4 种专属风格：`朱砂玉玺换标星环.png`、`青花瓷韵换标星环.png`、`紫微星盘换标星环.png`、`极光液态玻璃换标星环.png`。
 
 `.DS_Store` 不属于素材。目录中的 PNG 和 `.icns` 都会加入对应应用。没有匹配的应用不会猜测。已保存的旧记录不会自动补图标。
 

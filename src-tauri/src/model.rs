@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+const MAX_LOCAL_DEV_SCHEMA_VERSION: u64 = 4;
+pub const MAX_SNIPPET_TITLE_CHARS: usize = 60;
+pub const MAX_SNIPPET_CONTENT_CHARS: usize = 8192;
+pub const MAX_SNIPPET_TAG_CHARS: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
@@ -41,6 +45,8 @@ pub struct AppEntry {
     pub name: String,
     pub bundle_id: Option<String>,
     pub app_path: String,
+    #[serde(default)]
+    pub is_self: bool,
     pub icons: Vec<IconEntry>,
     pub selected_icon_id: Option<String>,
     pub last_applied_icon_id: Option<String>,
@@ -62,6 +68,27 @@ pub enum DockDisplayMode {
     Ball,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DockRingStyle {
+    Classic,
+    Starfield,
+    #[default]
+    Astrolabe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnippetEntry {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IconConfig {
@@ -73,14 +100,12 @@ pub struct IconConfig {
     pub dock_position: Option<DockPosition>,
     #[serde(default)]
     pub dock_display_mode: DockDisplayMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OperationResult {
-    pub success: bool,
-    pub code: String,
-    pub message: String,
+    #[serde(default)]
+    pub dock_ring_style: DockRingStyle,
+    #[serde(default = "default_fullscreen_overlay")]
+    pub fullscreen_overlay: bool,
+    #[serde(default)]
+    pub snippets: Vec<SnippetEntry>,
 }
 
 pub fn new_id() -> String {
@@ -93,6 +118,9 @@ pub fn empty_config() -> IconConfig {
         apps: Vec::new(),
         dock_position: None,
         dock_display_mode: DockDisplayMode::default(),
+        dock_ring_style: DockRingStyle::default(),
+        fullscreen_overlay: true,
+        snippets: Vec::new(),
     }
 }
 
@@ -106,7 +134,7 @@ pub fn parse_config(text: &str) -> Result<IconConfig, ConfigError> {
     };
 
     let version = match object.get("schemaVersion") {
-        None | Some(serde_json::Value::Null) => 1,
+        None | Some(serde_json::Value::Null) => u64::from(CURRENT_SCHEMA_VERSION),
         Some(serde_json::Value::Number(number)) => number.as_u64().ok_or_else(|| {
             ConfigError::invalid("schemaVersion 不是有效的版本号，原始内容不会被覆盖。")
         })?,
@@ -117,11 +145,12 @@ pub fn parse_config(text: &str) -> Result<IconConfig, ConfigError> {
         }
     };
 
-    if version > u64::from(CURRENT_SCHEMA_VERSION) {
+    if version > MAX_LOCAL_DEV_SCHEMA_VERSION {
         return Err(ConfigError::UnsupportedVersion { version });
     }
 
     object.insert("schemaVersion".into(), CURRENT_SCHEMA_VERSION.into());
+    object.remove("focusRingStyle");
     let config: IconConfig = serde_json::from_value(value)
         .map_err(|_| ConfigError::invalid("配置字段不符合当前结构，原始内容不会被覆盖。"))?;
     validate_config(&config)?;
@@ -137,13 +166,22 @@ pub fn validate_config(config: &IconConfig) -> Result<(), ConfigError> {
 
     let mut seen_ids = Vec::new();
     let mut seen_paths = Vec::new();
-    for app in &config.apps {
+    for (index, app) in config.apps.iter().enumerate() {
+        if app.is_self && index != 0 {
+            return Err(ConfigError::invalid("本应用记录只能位于列表第一位。"));
+        }
         remember_id(&mut seen_ids, &app.id)?;
         validate_app(app, &mut seen_ids)?;
-        if seen_paths.iter().any(|path: &String| path == &app.app_path) {
-            return Err(ConfigError::invalid("配置里有重复的应用路径。"));
+        if !app.app_path.is_empty() {
+            if seen_paths.iter().any(|path: &String| path == &app.app_path) {
+                return Err(ConfigError::invalid("配置里有重复的应用路径。"));
+            }
+            seen_paths.push(app.app_path.clone());
         }
-        seen_paths.push(app.app_path.clone());
+    }
+    for snippet in &config.snippets {
+        remember_id(&mut seen_ids, &snippet.id)?;
+        validate_snippet(snippet)?;
     }
     Ok(())
 }
@@ -152,7 +190,9 @@ fn validate_app(app: &AppEntry, seen_ids: &mut Vec<String>) -> Result<(), Config
     if app.name.trim().is_empty() {
         return Err(ConfigError::invalid("应用名称不能为空。"));
     }
-    validate_app_path(&app.app_path)?;
+    if !app.is_self || !app.app_path.is_empty() {
+        validate_app_path(&app.app_path)?;
+    }
     if let Some(bundle_id) = &app.bundle_id {
         if bundle_id.trim().is_empty() || bundle_id.contains('/') || bundle_id.contains('\0') {
             return Err(ConfigError::invalid("Bundle Identifier 无效。"));
@@ -248,8 +288,46 @@ fn is_uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok()
 }
 
+fn validate_snippet(snippet: &SnippetEntry) -> Result<(), ConfigError> {
+    let trimmed_title = snippet.title.trim();
+    if trimmed_title.is_empty()
+        || snippet.title.chars().any(char::is_control)
+        || trimmed_title.chars().count() > MAX_SNIPPET_TITLE_CHARS
+    {
+        return Err(ConfigError::invalid(format!(
+            "片段标题不能为空、包含控制字符或超过 {MAX_SNIPPET_TITLE_CHARS} 个字符。"
+        )));
+    }
+    if snippet.content.trim().is_empty()
+        || snippet.content.contains('\0')
+        || snippet.content.chars().count() > MAX_SNIPPET_CONTENT_CHARS
+    {
+        return Err(ConfigError::invalid(format!(
+            "片段内容不能为空、包含空字符或超过 {MAX_SNIPPET_CONTENT_CHARS} 个字符。"
+        )));
+    }
+    if let Some(tag) = &snippet.tag {
+        let trimmed_tag = tag.trim();
+        if trimmed_tag.is_empty()
+            || tag.chars().any(char::is_control)
+            || trimmed_tag.chars().count() > MAX_SNIPPET_TAG_CHARS
+        {
+            return Err(ConfigError::invalid(format!(
+                "片段标签不能为空白、包含控制字符或超过 {MAX_SNIPPET_TAG_CHARS} 个字符。"
+            )));
+        }
+    }
+    validate_time(&snippet.created_at, "createdAt")?;
+    validate_time(&snippet.updated_at, "updatedAt")?;
+    Ok(())
+}
+
 fn current_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
+}
+
+fn default_fullscreen_overlay() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -271,6 +349,7 @@ mod tests {
             name: "kitty".to_string(),
             bundle_id: Some("net.kovidgoyal.kitty".to_string()),
             app_path: path.to_string(),
+            is_self: false,
             icons,
             selected_icon_id: None,
             last_applied_icon_id: None,
@@ -279,8 +358,11 @@ mod tests {
     }
 
     const APP_ID: &str = "11111111-1111-4111-8111-111111111111";
+    const SELF_ID: &str = "00000000-0000-4000-8000-000000000000";
     const ICON_A: &str = "22222222-2222-4222-8222-222222222222";
     const ICON_B: &str = "33333333-3333-4333-8333-333333333333";
+
+    const SNIPPET_A: &str = "55555555-5555-4555-8555-555555555555";
 
     fn sample() -> IconConfig {
         let mut entry = app(
@@ -296,6 +378,20 @@ mod tests {
             apps: vec![entry],
             dock_position: None,
             dock_display_mode: DockDisplayMode::default(),
+            dock_ring_style: DockRingStyle::default(),
+            fullscreen_overlay: true,
+            snippets: Vec::new(),
+        }
+    }
+
+    fn snippet(id: &str) -> SnippetEntry {
+        SnippetEntry {
+            id: id.to_string(),
+            title: "查看端口占用".to_string(),
+            content: "lsof -i :3000\necho done".to_string(),
+            tag: Some("macOS".to_string()),
+            created_at: "2026-11-27T08:00:00Z".to_string(),
+            updated_at: "2026-11-27T08:00:00Z".to_string(),
         }
     }
 
@@ -307,6 +403,8 @@ mod tests {
         let parsed = parse_config(&text).expect("sample config should parse");
         assert_eq!(parsed.apps[0].selected_icon_id.as_deref(), Some(ICON_A));
         assert_eq!(parsed.apps[0].last_applied_icon_id.as_deref(), Some(ICON_B));
+        assert!(parsed.fullscreen_overlay);
+        assert!(parsed.snippets.is_empty());
     }
 
     #[test]
@@ -328,22 +426,174 @@ mod tests {
                 "lastAppliedAt": null
             }]
         }"#;
-        for version in ["", "\"schemaVersion\": 1,", "\"schemaVersion\": 0,"] {
+        for version in [
+            "",
+            "\"schemaVersion\": 1,",
+            "\"schemaVersion\": 0,",
+            "\"schemaVersion\": 2,",
+            "\"schemaVersion\": 3,",
+            "\"schemaVersion\": 4,",
+        ] {
             let input = legacy.replacen('{', &format!("{{{version}"), 1);
             let migrated = parse_config(&input).expect("old configuration should migrate");
             assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
             assert_eq!(migrated.dock_position, None);
+            assert_eq!(migrated.dock_display_mode, DockDisplayMode::Dock);
+            assert_eq!(migrated.dock_ring_style, DockRingStyle::Astrolabe);
+            assert!(migrated.fullscreen_overlay);
+            assert!(migrated.snippets.is_empty());
+            assert!(!migrated.apps[0].is_self);
             assert_eq!(migrated.apps[0].id, APP_ID);
             assert_eq!(migrated.apps[0].icons[0].id, ICON_A);
         }
 
-        let future = r#"{"schemaVersion": 9, "apps": []}"#;
-        let error = parse_config(future).expect_err("future schema should be rejected");
+        for future in [
+            r#"{"schemaVersion": 5, "apps": []}"#,
+            r#"{"schemaVersion": 9, "apps": []}"#,
+        ] {
+            let error = parse_config(future).expect_err("future schema should be rejected");
+            assert!(matches!(error, ConfigError::UnsupportedVersion { .. }));
+            assert!(!error.message().contains("apps: []"));
+        }
+
+        let unknown_ring_style = r#"{"schemaVersion": 1, "dockRingStyle": "nebula", "apps": []}"#;
         assert!(matches!(
-            error,
-            ConfigError::UnsupportedVersion { version: 9 }
+            parse_config(unknown_ring_style),
+            Err(ConfigError::Invalid(_))
         ));
-        assert!(!error.message().contains("apps: []"));
+
+        let legacy_focus_style = r#"{"schemaVersion": 1, "focusRingStyle": "ember", "apps": []}"#;
+        assert!(parse_config(legacy_focus_style).is_ok());
+    }
+
+    #[test]
+    fn validates_self_entry_position_and_paths() {
+        let mut self_entry = app(SELF_ID, "", Vec::new());
+        self_entry.name = "Icon Manager".to_string();
+        self_entry.bundle_id = Some(crate::catalog::SELF_BUNDLE_ID.to_string());
+        self_entry.is_self = true;
+
+        let normal = app(APP_ID, "/Applications/kitty.app", Vec::new());
+
+        let valid_dev = IconConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            apps: vec![self_entry.clone(), normal.clone()],
+            dock_position: None,
+            dock_display_mode: DockDisplayMode::Dock,
+            dock_ring_style: DockRingStyle::Astrolabe,
+            fullscreen_overlay: true,
+            snippets: Vec::new(),
+        };
+        validate_config(&valid_dev).expect("self entry at index 0 with empty dev path is valid");
+
+        let mut valid_bundled = valid_dev.clone();
+        valid_bundled.apps[0].app_path = "/Applications/Icon Manager.app".to_string();
+        validate_config(&valid_bundled)
+            .expect("self entry at index 0 with valid .app path is valid");
+
+        let mut invalid_self_path = valid_dev.clone();
+        invalid_self_path.apps[0].app_path = "relative.app".to_string();
+        assert!(validate_config(&invalid_self_path).is_err());
+
+        let not_first = IconConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            apps: vec![normal.clone(), self_entry.clone()],
+            dock_position: None,
+            dock_display_mode: DockDisplayMode::Dock,
+            dock_ring_style: DockRingStyle::Astrolabe,
+            fullscreen_overlay: true,
+            snippets: Vec::new(),
+        };
+        assert!(validate_config(&not_first).is_err());
+
+        let duplicate_self = IconConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            apps: vec![self_entry.clone(), self_entry],
+            dock_position: None,
+            dock_display_mode: DockDisplayMode::Dock,
+            dock_ring_style: DockRingStyle::Astrolabe,
+            fullscreen_overlay: true,
+            snippets: Vec::new(),
+        };
+        assert!(validate_config(&duplicate_self).is_err());
+
+        let mut empty_normal = normal;
+        empty_normal.app_path = String::new();
+        let invalid_normal = IconConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            apps: vec![empty_normal],
+            dock_position: None,
+            dock_display_mode: DockDisplayMode::Dock,
+            dock_ring_style: DockRingStyle::Astrolabe,
+            fullscreen_overlay: true,
+            snippets: Vec::new(),
+        };
+        assert!(validate_config(&invalid_normal).is_err());
+    }
+
+    #[test]
+    fn validates_snippets_fields_and_duplicate_ids() {
+        let mut config = sample();
+        config.snippets = vec![
+            snippet(SNIPPET_A),
+            SnippetEntry {
+                id: "66666666-6666-4666-8666-666666666666".to_string(),
+                title: "无标签片段".to_string(),
+                content: "cargo test".to_string(),
+                tag: None,
+                created_at: "2026-11-27T08:00:00Z".to_string(),
+                updated_at: "2026-11-27T08:01:00Z".to_string(),
+            },
+        ];
+        validate_config(&config).expect("valid snippets should pass");
+
+        let mut bad = config.clone();
+        bad.snippets[0].id = "not-a-uuid".to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].id = APP_ID.to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[1].id = SNIPPET_A.to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].title = "   ".to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].title = "a".repeat(MAX_SNIPPET_TITLE_CHARS + 1);
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].title = "bad\ntitle".to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].content = " \n\t ".to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].content = "a".repeat(MAX_SNIPPET_CONTENT_CHARS + 1);
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].content = "ab\0cd".to_string();
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].tag = Some("   ".to_string());
+        assert!(validate_config(&bad).is_err());
+
+        bad = config.clone();
+        bad.snippets[0].tag = Some("x".repeat(MAX_SNIPPET_TAG_CHARS + 1));
+        assert!(validate_config(&bad).is_err());
+
+        bad = config;
+        bad.snippets[0].updated_at = "not-rfc3339".to_string();
+        assert!(validate_config(&bad).is_err());
     }
 
     #[test]

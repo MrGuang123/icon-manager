@@ -3,17 +3,17 @@ import {
   catalogError,
   createManagedApp,
   describeManagedApp,
-  inspectManagedPng,
+  iconNameFromFile,
+  inspectManagedIcon,
   listBuiltinIcons,
   managedIconPreview,
   pickManagedApp,
-  pickManagedPngs,
-  pngNameFromFile,
+  pickManagedIcons,
   updateManagedApp,
   type AppMetadata,
   type BuiltinIconPreview,
   type IconDraft,
-  type ManagedPng,
+  type ManagedIcon,
 } from "../catalog";
 import { Button } from "../components/Button";
 import { DropOverlay } from "../components/DropOverlay";
@@ -79,9 +79,10 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
   const feedbackRegion = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState<BusyState>(null);
 
+  const isSelf = mode === "edit" && Boolean(app?.isSelf);
   const isBusy = busy !== null || loadingIcons;
   const displayedIconCount = (loadingIcons && app ? app.icons.length : icons.length) + (mode === "create" ? bundledIcons.length : 0);
-  const canSave = Boolean(appPath) && (mode === "create" || icons.length > 0);
+  const canSave = (isSelf || Boolean(appPath)) && (mode === "create" || icons.length > 0);
   const dirty = mode === "create"
     ? Boolean(appPath || icons.length)
     : appPath !== initialPath || (!loadingIcons && (
@@ -173,7 +174,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
     setBundleId(metadata.bundleId);
   }
 
-  function appendPngs(items: ManagedPng[]) {
+  function appendPngs(items: ManagedIcon[]) {
     if (items.length === 0) {
       return;
     }
@@ -207,7 +208,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
     setBusy("icons");
     setFeedback(null);
     try {
-      const selected = await pickManagedPngs();
+      const selected = await pickManagedIcons();
       if (selected.length > 0) {
         appendPngs(selected);
         setFeedback({ tone: "success", message: `已加入 ${selected.length} 张图标，保存后才会写入图标库。` });
@@ -236,13 +237,13 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
   async function addDroppedPngs(paths: string[]) {
     setBusy("icons");
     setFeedback(null);
-    const added: ManagedPng[] = [];
+    const added: ManagedIcon[] = [];
     const failures: string[] = [];
     try {
       for (const path of paths) {
-        const name = pngNameFromFile(fileNameFromPath(path));
+        const name = iconNameFromFile(fileNameFromPath(path));
         try {
-          added.push(await inspectManagedPng(path));
+          added.push(await inspectManagedIcon(path));
         } catch (error) {
           failures.push(`${name}：${catalogError(error).message}`);
         }
@@ -269,7 +270,11 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
       return;
     }
     if (appPaths.length > 0) {
-      await applyDroppedApp(appPaths[0]);
+      if (isSelf) {
+        setFeedback({ tone: "info", message: "本应用记录已锁定目标应用，不支持替换为其他 .app。" });
+      } else {
+        await applyDroppedApp(appPaths[0]);
+      }
     }
     if (pngPaths.length > 0) {
       await addDroppedPngs(pngPaths);
@@ -279,15 +284,19 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
   const { dragging, kinds } = useFileDrop((paths) => void handleDrop(paths), !isBusy);
   useImperativeHandle(ref, () => ({ dirty, busy: busy !== null || dragging, save }));
   const dropTitle =
-    kinds.apps > 0 && kinds.pngs > 0
+    !isSelf && kinds.apps > 0 && kinds.pngs > 0
       ? "松开以填入应用和图标"
-      : kinds.apps > 0
+      : !isSelf && kinds.apps > 0
         ? "松开以填入应用"
-        : `松开以添加 ${kinds.pngs} 张图标`;
+        : kinds.pngs > 0
+          ? `松开以添加 ${kinds.pngs} 张图标`
+          : "当前编辑页已锁定目标应用";
   const dropDetail =
-    kinds.apps > 0
+    !isSelf && kinds.apps > 0
       ? "会自动读取应用名称和 Bundle Identifier。"
-      : "图标会先加入草稿，点击保存后才写入本地图标库。";
+      : kinds.pngs > 0
+        ? "图标会先加入草稿，点击保存后才写入本地图标库。"
+        : "本应用记录不支持改绑为其他 .app，请拖入 PNG 或 ICNS 图标。";
 
   function removeIcon(icon: DraftIcon) {
     setIcons((current) => current.filter((item) => item.key !== icon.key));
@@ -311,7 +320,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
 
   async function save(): Promise<boolean> {
     if (isBusy) return false;
-    if (!appPath) {
+    if (!isSelf && !appPath) {
       return saveError("请先选择一个应用程序。");
     }
     if (mode === "edit" && !app) {
@@ -351,9 +360,8 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
               <ChevronLeftIcon width={15} height={15} />
               返回应用库
             </button>
-            <p className="eyebrow mt-4">ICON MANAGER</p>
-            <h1 className="wordmark page-title">{title}</h1>
-            <p className="page-subtitle">保存只写入本地配置，不会修改系统图标。</p>
+            <h1 className="page-title mt-3">{title}</h1>
+            <p className="hint-text mt-2">保存只写入本地配置，不会修改系统图标。</p>
           </div>
           <div className="editor-summary" aria-hidden="true">
             <span className="summary-number">{displayedIconCount}</span>
@@ -366,32 +374,42 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
             <div className="section-head">
               <div>
                 <h2 className="section-title">目标应用</h2>
-                <p className="section-desc">选择或拖入一个 macOS 应用包（.app）。</p>
+                <p className="section-desc">
+                  {isSelf
+                    ? "本应用目标已自动锁定，不支持更改为其他应用。"
+                    : "选择或拖入一个 macOS 应用包（.app）。"}
+                </p>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={isBusy}
-                onClick={() => void chooseApp()}
-                title="打开文件选择器"
-              >
-                {busy === "app" ? <span className="spinner" aria-hidden="true" /> : <FolderIcon width={14} height={14} />}
-                {busy === "app" ? "正在读取…" : appPath ? "重新选择" : "选择应用"}
-              </Button>
+              {isSelf ? (
+                <span className="self-badge self-badge-lock">本应用 · 已锁定</span>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={isBusy}
+                  onClick={() => void chooseApp()}
+                  title="打开文件选择器"
+                >
+                  {busy === "app" ? <span className="spinner" aria-hidden="true" /> : <FolderIcon width={14} height={14} />}
+                  {busy === "app" ? "正在读取…" : appPath ? "重新选择" : "选择应用"}
+                </Button>
+              )}
             </div>
 
-            <div className={`app-target ${appPath ? "is-set" : ""}`}>
+            <div className={`app-target ${isSelf || appPath ? "is-set" : ""}`}>
               <span className="app-target-icon" aria-hidden="true">
                 <FolderIcon width={22} height={22} />
               </span>
               <div className="min-w-0 flex-1">
                 <p className="app-target-name">{appName || "尚未选择应用"}</p>
                 <p className="path-line" title={appPath || undefined}>
-                  {appPath || "从 Finder 拖入 .app，或点击右上角选择应用。"}
+                  {isSelf && !appPath
+                    ? "开发模式：打包后将自动指向 Icon Manager.app"
+                    : appPath || "从 Finder 拖入 .app，或点击右上角选择应用。"}
                 </p>
                 <p className="bundle-line">{bundleId ?? "无 Bundle Identifier"}</p>
               </div>
-              <span className="drop-hint">拖入 .app</span>
+              <span className="drop-hint">{isSelf ? "自动定位" : "拖入 .app"}</span>
             </div>
           </div>
 

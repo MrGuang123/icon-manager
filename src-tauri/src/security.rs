@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::apply_selected_icon;
+use crate::error::ErrorCode;
 use crate::model::parse_config;
 use crate::storage::IconStore;
 
@@ -84,6 +85,6 @@ fn applying_an_unknown_saved_id_does_not_record_success() {
     let root = TempDir::new();
     let store = IconStore::open(&root.0).unwrap();
     let error = apply_selected_icon(&store, "99999999-9999-4999-8999-999999999999").unwrap_err();
-    assert_eq!(error.code, "TARGET_NOT_FOUND");
+    assert_eq!(error.code, ErrorCode::TargetNotFound);
     assert!(store.load().unwrap().apps.is_empty());
 }

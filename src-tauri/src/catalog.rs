@@ -11,10 +11,20 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::builtin::matching_icons;
-use crate::icon::{apply_validated_icon, clear_custom_icon, preview_png_bytes, system_icon_png};
-use crate::model::{AppEntry, IconEntry, new_id};
-use crate::selection::{base64_encode, inspect_app_path};
-use crate::storage::{IconStore, StoreError};
+use crate::error::{AppError, ErrorCode};
+use crate::icon::{
+    apply_self_icon, apply_validated_icon, clear_custom_icon, clear_self_icon, preview_png_bytes,
+    self_system_icon_png, sync_runtime_app_icon, system_icon_png,
+};
+use crate::model::{AppEntry, IconConfig, IconEntry, new_id};
+use crate::selection::{base64_encode, current_app_bundle_path, inspect_app_path};
+use crate::storage::IconStore;
+
+pub(crate) const SELF_APP_NAME: &str = "Icon Manager";
+pub(crate) const SELF_BUNDLE_ID: &str = "com.iconmanager.desktop";
+pub(crate) const LEGACY_SELF_BUNDLE_ID: &str = "com.iconmanager.app";
+const DEFAULT_SELF_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
+static SELF_SYNC_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,17 +50,136 @@ pub struct IconPreview {
     pub preview_data_url: String,
 }
 
-fn open_store<R: Runtime>(app: &AppHandle<R>) -> Result<IconStore, StoreError> {
+fn open_store<R: Runtime>(app: &AppHandle<R>) -> Result<IconStore, AppError> {
     IconStore::open_for_app(app)
 }
 
 #[tauri::command]
-pub fn list_managed_apps(app: AppHandle) -> Result<Vec<AppEntry>, StoreError> {
-    list_apps(&open_store(&app)?)
+pub fn list_managed_apps(app: AppHandle) -> Result<Vec<AppEntry>, AppError> {
+    let store = open_store(&app)?;
+    let bundle = current_app_bundle_path();
+    let config = ensure_self_entry(
+        &store,
+        builtin_icon_root(&app).as_deref(),
+        bundle.as_deref(),
+    )?;
+    Ok(config.apps)
+}
+
+pub fn initialize_on_startup<R: Runtime>(app: &AppHandle<R>) {
+    let Ok(store) = open_store(app) else {
+        return;
+    };
+    let bundle = current_app_bundle_path();
+    let Ok(config) = ensure_self_entry(
+        &store,
+        builtin_icon_root(app).as_deref(),
+        bundle.as_deref(),
+    ) else {
+        return;
+    };
+    sync_self_runtime_icon_from_config(&store, &config);
+}
+
+pub fn sync_self_runtime_icon_if_applied<R: Runtime>(app: &AppHandle<R>) {
+    let Ok(store) = open_store(app) else {
+        return;
+    };
+    let Ok(config) = store.load() else {
+        return;
+    };
+    sync_self_runtime_icon_from_config(&store, &config);
+}
+
+fn sync_self_runtime_icon_from_config(store: &IconStore, config: &IconConfig) {
+    let Some(self_app) = config.apps.first().filter(|entry| entry.is_self) else {
+        return;
+    };
+    let Some(applied_id) = self_app.last_applied_icon_id.as_deref() else {
+        return;
+    };
+    let Some(icon) = self_app.icons.iter().find(|icon| icon.id == applied_id) else {
+        return;
+    };
+    let Ok(path) = store.icon_file(&icon.stored_file_name) else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return;
+    };
+    let _ = sync_runtime_app_icon(&bytes);
+}
+
+pub(crate) fn ensure_self_entry(
+    store: &IconStore,
+    builtin_root: Option<&Path>,
+    current_bundle: Option<&Path>,
+) -> Result<IconConfig, AppError> {
+    let _guard = SELF_SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut config = store.load()?;
+    let live_path = current_bundle
+        .and_then(|path| path.canonicalize().ok())
+        .and_then(|path| path.to_str().map(ToOwned::to_owned))
+        .unwrap_or_default();
+
+    if config.apps.first().is_some_and(|app| app.is_self) {
+        let target_path = if !live_path.is_empty()
+            && config.apps[1..].iter().any(|app| app.app_path == live_path)
+        {
+            config.apps[0].app_path.clone()
+        } else {
+            live_path
+        };
+        let entry = &mut config.apps[0];
+        if entry.app_path != target_path || entry.bundle_id.as_deref() != Some(SELF_BUNDLE_ID) {
+            entry.app_path = target_path;
+            entry.bundle_id = Some(SELF_BUNDLE_ID.to_string());
+            store.save(&config)?;
+        }
+        return Ok(config);
+    }
+
+    let mut imported = Vec::new();
+    if let Some(root) = builtin_root {
+        append_builtin_icons(store, root, SELF_BUNDLE_ID, &mut imported)?;
+    }
+
+    let self_path = if !live_path.is_empty()
+        && config.apps.iter().any(|app| app.app_path == live_path)
+    {
+        String::new()
+    } else {
+        live_path
+    };
+
+    let entry = AppEntry {
+        id: new_id(),
+        name: SELF_APP_NAME.to_string(),
+        bundle_id: Some(SELF_BUNDLE_ID.to_string()),
+        app_path: self_path,
+        is_self: true,
+        icons: imported,
+        selected_icon_id: None,
+        last_applied_icon_id: None,
+        last_applied_at: None,
+    };
+    let imported_files: Vec<String> = entry
+        .icons
+        .iter()
+        .map(|icon| icon.stored_file_name.clone())
+        .collect();
+    config.apps.insert(0, entry);
+    if let Err(error) = store.save(&config) {
+        rollback_imported(store, &imported_files);
+        return Err(error);
+    }
+    Ok(config)
 }
 
 #[tauri::command]
-pub fn describe_managed_app(path: String) -> Result<AppMetadata, StoreError> {
+pub fn describe_managed_app(path: String) -> Result<AppMetadata, AppError> {
     describe_app(Path::new(&path))
 }
 
@@ -59,7 +188,7 @@ pub fn create_managed_app(
     app: AppHandle,
     app_path: String,
     icons: Vec<IconDraft>,
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     create_app_with_builtins(
         &open_store(&app)?,
         Path::new(&app_path),
@@ -72,7 +201,7 @@ pub fn create_managed_app(
 pub fn list_builtin_icons(
     app: AppHandle,
     bundle_id: String,
-) -> Result<Vec<BuiltinIconPreview>, StoreError> {
+) -> Result<Vec<BuiltinIconPreview>, AppError> {
     let Some(root) = builtin_icon_root(&app) else {
         return Ok(Vec::new());
     };
@@ -85,12 +214,12 @@ pub fn update_managed_app(
     id: String,
     app_path: String,
     icons: Vec<IconDraft>,
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     update_app(&open_store(&app)?, &id, Path::new(&app_path), &icons)
 }
 
 #[tauri::command]
-pub fn delete_managed_app(app: AppHandle, id: String) -> Result<(), StoreError> {
+pub fn delete_managed_app(app: AppHandle, id: String) -> Result<(), AppError> {
     delete_app(&open_store(&app)?, &id)
 }
 
@@ -99,7 +228,7 @@ pub fn select_managed_icon(
     app: AppHandle,
     app_id: String,
     icon_id: String,
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     select_icon(&open_store(&app)?, &app_id, &icon_id)
 }
 
@@ -109,7 +238,7 @@ pub fn add_managed_icon(
     app_id: String,
     source_path: String,
     name: String,
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     add_icon(&open_store(&app)?, &app_id, Path::new(&source_path), &name)
 }
 
@@ -117,15 +246,20 @@ pub fn add_managed_icon(
 pub fn apply_managed_icon(
     app: AppHandle,
     app_id: String,
-) -> Result<crate::icon::IconApplyResult, StoreError> {
-    apply_selected_icon(&open_store(&app)?, &app_id)
+) -> Result<crate::icon::IconApplyResult, AppError> {
+    apply_selected_icon_with_bundle(
+        &open_store(&app)?,
+        &app_id,
+        current_app_bundle_path().as_deref(),
+    )
 }
 
 #[tauri::command]
-pub fn apply_all_managed_icons(app: AppHandle) -> Result<BatchApplyResult, StoreError> {
+pub fn apply_all_managed_icons(app: AppHandle) -> Result<BatchApplyResult, AppError> {
     let store = open_store(&app)?;
     let emitter = app.clone();
-    apply_all_selected_icons(&store, |progress| {
+    let bundle = current_app_bundle_path();
+    apply_all_selected_icons_with_bundle(&store, bundle.as_deref(), |progress| {
         use tauri::Emitter;
         let _ = emitter.emit("batch-apply-progress", &progress);
     })
@@ -135,33 +269,57 @@ pub fn apply_all_managed_icons(app: AppHandle) -> Result<BatchApplyResult, Store
 pub fn restore_managed_icon(
     app: AppHandle,
     app_id: String,
-) -> Result<crate::icon::IconApplyResult, StoreError> {
-    restore_default_icon(&open_store(&app)?, &app_id)
+) -> Result<crate::icon::IconApplyResult, AppError> {
+    restore_default_icon_with_bundle(
+        &open_store(&app)?,
+        &app_id,
+        current_app_bundle_path().as_deref(),
+    )
 }
 
 #[tauri::command]
-pub fn managed_icon_preview(app: AppHandle, icon_id: String) -> Result<IconPreview, StoreError> {
+pub fn managed_icon_preview(app: AppHandle, icon_id: String) -> Result<IconPreview, AppError> {
     preview_icon(&open_store(&app)?, &icon_id)
 }
 
 #[tauri::command]
-pub fn managed_app_system_icon(app: AppHandle, app_id: String) -> Result<String, StoreError> {
-    app_system_icon(&open_store(&app)?, &app_id)
+pub fn managed_app_system_icon(app: AppHandle, app_id: String) -> Result<String, AppError> {
+    app_system_icon_with_bundle(
+        &open_store(&app)?,
+        &app_id,
+        current_app_bundle_path().as_deref(),
+    )
 }
 
-fn app_system_icon(store: &IconStore, app_id: &str) -> Result<String, StoreError> {
+#[cfg(test)]
+fn app_system_icon(store: &IconStore, app_id: &str) -> Result<String, AppError> {
+    app_system_icon_with_bundle(store, app_id, None)
+}
+
+fn app_system_icon_with_bundle(
+    store: &IconStore,
+    app_id: &str,
+    current_bundle: Option<&Path>,
+) -> Result<String, AppError> {
     let config = store.load()?;
     let app = config
         .apps
         .iter()
         .find(|app| app.id == app_id)
-        .ok_or_else(|| StoreError::new("TARGET_NOT_FOUND", "找不到该应用。"))?;
-    let png = system_icon_png(&app.app_path)
-        .map_err(|error| StoreError::new(&error.code, error.message))?;
+        .ok_or_else(|| AppError::new(ErrorCode::TargetNotFound, "找不到该应用。"))?;
+    let png = if app.is_self {
+        match current_bundle {
+            Some(bundle) => self_system_icon_png(bundle)?,
+            None => DEFAULT_SELF_ICON_PNG.to_vec(),
+        }
+    } else {
+        system_icon_png(&app.app_path)?
+    };
     Ok(format!("data:image/png;base64,{}", base64_encode(&png)))
 }
 
-pub fn list_apps(store: &IconStore) -> Result<Vec<AppEntry>, StoreError> {
+#[cfg(test)]
+pub fn list_apps(store: &IconStore) -> Result<Vec<AppEntry>, AppError> {
     Ok(store.load()?.apps)
 }
 
@@ -169,14 +327,42 @@ pub fn list_apps(store: &IconStore) -> Result<Vec<AppEntry>, StoreError> {
 pub fn reorder_managed_apps(
     app: AppHandle,
     app_ids: Vec<String>,
-) -> Result<Vec<AppEntry>, StoreError> {
+) -> Result<Vec<AppEntry>, AppError> {
     reorder_apps(&open_store(&app)?, &app_ids)
 }
 
-fn reorder_apps(store: &IconStore, app_ids: &[String]) -> Result<Vec<AppEntry>, StoreError> {
+fn reorder_apps(store: &IconStore, app_ids: &[String]) -> Result<Vec<AppEntry>, AppError> {
     let mut config = store.load()?;
     let invalid_order =
-        || StoreError::new("ORDER_CHANGED", "应用列表已变化，已保留原顺序。请重试。");
+        || AppError::new(ErrorCode::OrderChanged, "应用列表已变化，已保留原顺序。请重试。");
+
+    if config.apps.first().is_some_and(|app| app.is_self) {
+        let self_id = config.apps[0].id.clone();
+        if app_ids.iter().skip(1).any(|id| id == &self_id) {
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
+                "本应用记录必须保持在列表第一位，不能移动。",
+            ));
+        }
+        let non_self_ids = if app_ids.first() == Some(&self_id) {
+            &app_ids[1..]
+        } else {
+            app_ids
+        };
+        if non_self_ids.len() != config.apps.len() - 1 {
+            return Err(invalid_order());
+        }
+        let mut rest = config.apps.split_off(1);
+        let mut entries: HashMap<_, _> = rest.drain(..).map(|app| (app.id.clone(), app)).collect();
+        let reordered = non_self_ids
+            .iter()
+            .map(|id| entries.remove(id).ok_or_else(invalid_order))
+            .collect::<Result<Vec<_>, _>>()?;
+        config.apps.extend(reordered);
+        store.save(&config)?;
+        return Ok(config.apps);
+    }
+
     if app_ids.len() != config.apps.len() {
         return Err(invalid_order());
     }
@@ -193,12 +379,21 @@ fn reorder_apps(store: &IconStore, app_ids: &[String]) -> Result<Vec<AppEntry>, 
     Ok(config.apps)
 }
 
-pub fn describe_app(path: &Path) -> Result<AppMetadata, StoreError> {
+pub fn describe_app(path: &Path) -> Result<AppMetadata, AppError> {
     let inspected = inspect_app_path(path)?;
     let plist_path = PathBuf::from(&inspected.path)
         .join("Contents")
         .join("Info.plist");
     let (plist_name, bundle_id) = read_bundle_metadata(&plist_path);
+    if matches!(
+        bundle_id.as_deref(),
+        Some(SELF_BUNDLE_ID | LEGACY_SELF_BUNDLE_ID)
+    ) {
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
+            "Icon Manager 已固定在列表第一位，不能重复添加。",
+        ));
+    }
     let name = plist_name.unwrap_or(inspected.name);
     Ok(AppMetadata {
         path: inspected.path,
@@ -212,7 +407,7 @@ pub fn create_app(
     store: &IconStore,
     app_path: &Path,
     icons: &[IconDraft],
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     create_app_with_builtins(store, app_path, icons, None)
 }
 
@@ -221,10 +416,10 @@ pub fn create_app_with_builtins(
     app_path: &Path,
     icons: &[IconDraft],
     builtin_root: Option<&Path>,
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     if icons.iter().any(|icon| icon.existing_id.is_some()) {
-        return Err(StoreError::new(
-            "INVALID_IMAGE",
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "新增应用只能导入新的图标文件。",
         ));
     }
@@ -246,6 +441,7 @@ pub fn create_app_with_builtins(
         name: metadata.name,
         bundle_id: metadata.bundle_id,
         app_path: metadata.path,
+        is_self: false,
         icons: imported,
         selected_icon_id,
         last_applied_icon_id: None,
@@ -266,24 +462,40 @@ pub fn update_app(
     id: &str,
     app_path: &Path,
     icons: &[IconDraft],
-) -> Result<AppEntry, StoreError> {
+) -> Result<AppEntry, AppError> {
     if icons.is_empty() {
-        return Err(StoreError::new("INVALID_IMAGE", "请至少保留一张图标。"));
+        return Err(AppError::new(ErrorCode::InvalidImage, "请至少保留一张图标。"));
     }
-    let metadata = describe_app(app_path)?;
     let mut config = store.load()?;
-    if config
-        .apps
-        .iter()
-        .any(|app| app.id != id && app.app_path == metadata.path)
-    {
-        return Err(duplicate_app());
-    }
     let Some(index) = config.apps.iter().position(|app| app.id == id) else {
-        return Err(StoreError::new("TARGET_NOT_FOUND", "找不到要编辑的应用。"));
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要编辑的应用。"));
     };
 
     let previous = config.apps[index].clone();
+    let metadata = if previous.is_self {
+        let requested = app_path.to_str().unwrap_or("");
+        if requested != previous.app_path {
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
+                "本应用记录已锁定目标应用，不能更改为其他应用。",
+            ));
+        }
+        AppMetadata {
+            path: previous.app_path.clone(),
+            name: previous.name.clone(),
+            bundle_id: previous.bundle_id.clone(),
+        }
+    } else {
+        let metadata = describe_app(app_path)?;
+        if config
+            .apps
+            .iter()
+            .any(|app| app.id != id && app.app_path == metadata.path)
+        {
+            return Err(duplicate_app());
+        }
+        metadata
+    };
     let mut next_icons = Vec::new();
     let mut imported_names = Vec::new();
     let mut seen_existing = Vec::new();
@@ -291,12 +503,12 @@ pub fn update_app(
         if let Some(existing_id) = &draft.existing_id {
             if seen_existing.iter().any(|id: &String| id == existing_id) {
                 rollback_imported(store, &imported_names);
-                return Err(StoreError::new("INVALID_IMAGE", "同一张图标不能重复保存。"));
+                return Err(AppError::new(ErrorCode::InvalidImage, "同一张图标不能重复保存。"));
             }
             seen_existing.push(existing_id.clone());
             let Some(existing) = previous.icons.iter().find(|icon| icon.id == *existing_id) else {
                 rollback_imported(store, &imported_names);
-                return Err(StoreError::new("TARGET_NOT_FOUND", "找不到要保留的图标。"));
+                return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要保留的图标。"));
             };
             let mut kept = existing.clone();
             kept.name = normalized_name(&draft.name, &existing.name);
@@ -304,9 +516,9 @@ pub fn update_app(
         } else {
             let Some(source) = draft.source_path.as_deref() else {
                 rollback_imported(store, &imported_names);
-                return Err(StoreError::new("INVALID_IMAGE", "新图标缺少文件。"));
+                return Err(AppError::new(ErrorCode::InvalidImage, "新图标缺少文件。"));
             };
-            match store.import_png(Path::new(source), Some(&draft.name)) {
+            match store.import_icon(Path::new(source), Some(&draft.name)) {
                 Ok(icon) => {
                     imported_names.push(icon.stored_file_name.clone());
                     next_icons.push(icon);
@@ -329,7 +541,13 @@ pub fn update_app(
         .selected_icon_id
         .clone()
         .filter(|selected| next_icons.iter().any(|icon| icon.id == *selected))
-        .or_else(|| next_icons.first().map(|icon| icon.id.clone()));
+        .or_else(|| {
+            if previous.selected_icon_id.is_some() || previous.icons.is_empty() {
+                next_icons.first().map(|icon| icon.id.clone())
+            } else {
+                None
+            }
+        });
     let last_applied_icon_id = previous
         .last_applied_icon_id
         .clone()
@@ -345,6 +563,7 @@ pub fn update_app(
         name: metadata.name,
         bundle_id: metadata.bundle_id,
         app_path: metadata.path,
+        is_self: previous.is_self,
         icons: next_icons,
         selected_icon_id,
         last_applied_icon_id,
@@ -361,11 +580,17 @@ pub fn update_app(
     Ok(saved)
 }
 
-pub fn delete_app(store: &IconStore, id: &str) -> Result<(), StoreError> {
+pub fn delete_app(store: &IconStore, id: &str) -> Result<(), AppError> {
     let mut config = store.load()?;
     let Some(index) = config.apps.iter().position(|app| app.id == id) else {
-        return Err(StoreError::new("TARGET_NOT_FOUND", "找不到要删除的应用。"));
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要删除的应用。"));
     };
+    if config.apps[index].is_self {
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
+            "Icon Manager 为本应用固定记录，不能删除。",
+        ));
+    }
     let removed = config.apps.remove(index);
     store.save(&config)?;
     for icon in removed.icons {
@@ -374,13 +599,13 @@ pub fn delete_app(store: &IconStore, id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub fn select_icon(store: &IconStore, app_id: &str, icon_id: &str) -> Result<AppEntry, StoreError> {
+pub fn select_icon(store: &IconStore, app_id: &str, icon_id: &str) -> Result<AppEntry, AppError> {
     let mut config = store.load()?;
     let Some(app) = config.apps.iter_mut().find(|app| app.id == app_id) else {
-        return Err(StoreError::new("TARGET_NOT_FOUND", "找不到这个应用。"));
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到这个应用。"));
     };
     if !app.icons.iter().any(|icon| icon.id == icon_id) {
-        return Err(StoreError::new("TARGET_NOT_FOUND", "找不到要选中的图标。"));
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要选中的图标。"));
     }
     app.selected_icon_id = Some(icon_id.to_string());
     let saved = app.clone();
@@ -393,8 +618,8 @@ pub fn add_icon(
     app_id: &str,
     source: &Path,
     name: &str,
-) -> Result<AppEntry, StoreError> {
-    let imported = store.import_png(source, Some(name))?;
+) -> Result<AppEntry, AppError> {
+    let imported = store.import_icon(source, Some(name))?;
     let mut config = match store.load() {
         Ok(config) => config,
         Err(error) => {
@@ -404,8 +629,8 @@ pub fn add_icon(
     };
     let Some(app) = config.apps.iter_mut().find(|app| app.id == app_id) else {
         let _ = store.delete_icon(&imported.stored_file_name);
-        return Err(StoreError::new(
-            "TARGET_NOT_FOUND",
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
             "找不到要添加图标的应用。",
         ));
     };
@@ -421,57 +646,112 @@ pub fn add_icon(
     Ok(saved)
 }
 
+#[cfg(test)]
 pub fn apply_selected_icon(
     store: &IconStore,
     app_id: &str,
-) -> Result<crate::icon::IconApplyResult, StoreError> {
+) -> Result<crate::icon::IconApplyResult, AppError> {
+    apply_selected_icon_with_bundle(store, app_id, None)
+}
+
+pub(crate) fn apply_selected_icon_with_bundle(
+    store: &IconStore,
+    app_id: &str,
+    current_bundle: Option<&Path>,
+) -> Result<crate::icon::IconApplyResult, AppError> {
     let mut config = store.load()?;
     let Some(index) = config.apps.iter().position(|app| app.id == app_id) else {
-        return Err(StoreError::new(
-            "TARGET_NOT_FOUND",
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
             "找不到要应用图标的应用。",
         ));
     };
     let app = config.apps[index].clone();
     let Some(selected_id) = app.selected_icon_id.clone() else {
-        return Err(StoreError::new("INVALID_IMAGE", "请先选中一张图标。"));
+        return Err(AppError::new(ErrorCode::InvalidImage, "请先选中一张图标。"));
     };
     let Some(icon) = app.icons.iter().find(|icon| icon.id == selected_id) else {
-        return Err(StoreError::new(
-            "INVALID_IMAGE",
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "选中的图标已经不在这个应用中。",
         ));
     };
+
+    if app.is_self {
+        let Some(bundle) = current_bundle else {
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
+                "当前为开发模式，没有可替换的 .app 应用包。请在正式打包后的 Icon Manager.app 中执行替换。",
+            ));
+        };
+        let bytes = std::fs::read(store.icon_file(&icon.stored_file_name)?)?;
+        let result = apply_self_icon(bundle, bytes)?;
+        if let Ok(canonical) = bundle.canonicalize()
+            && let Some(bundle_str) = canonical.to_str()
+            && !config.apps[1..].iter().any(|item| item.app_path == bundle_str)
+        {
+            config.apps[index].app_path = bundle_str.to_string();
+        }
+        config.apps[index].last_applied_icon_id = Some(selected_id);
+        config.apps[index].last_applied_at = Some(now_rfc3339()?);
+        store.save(&config)?;
+        return Ok(result);
+    }
+
     let bytes = std::fs::read(store.icon_file(&icon.stored_file_name)?)?;
-    let result = apply_validated_icon(&app.app_path, bytes)
-        .map_err(|error| StoreError::new(&error.code, error.message))?;
+    let result = apply_validated_icon(&app.app_path, bytes)?;
     config.apps[index].last_applied_icon_id = Some(selected_id);
     config.apps[index].last_applied_at = Some(now_rfc3339()?);
     store.save(&config)?;
     Ok(result)
 }
 
+#[cfg(test)]
 pub fn restore_default_icon(
     store: &IconStore,
     app_id: &str,
-) -> Result<crate::icon::IconApplyResult, StoreError> {
+) -> Result<crate::icon::IconApplyResult, AppError> {
+    restore_default_icon_with_bundle(store, app_id, None)
+}
+
+pub(crate) fn restore_default_icon_with_bundle(
+    store: &IconStore,
+    app_id: &str,
+    current_bundle: Option<&Path>,
+) -> Result<crate::icon::IconApplyResult, AppError> {
     let mut config = store.load()?;
     let Some(index) = config.apps.iter().position(|app| app.id == app_id) else {
-        return Err(StoreError::new(
-            "TARGET_NOT_FOUND",
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
             "找不到要恢复图标的应用。",
         ));
     };
     let saved_icons = config.apps[index].icons.clone();
-    let app_path = config.apps[index].app_path.clone();
-    let result = clear_custom_icon(&app_path)
-        .map_err(|error| StoreError::new(&error.code, error.message))?;
+    let result = if config.apps[index].is_self {
+        let Some(bundle) = current_bundle else {
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
+                "当前为开发模式，没有可恢复的 .app 应用包。请在正式打包后的 Icon Manager.app 中执行恢复。",
+            ));
+        };
+        let cleared = clear_self_icon(bundle)?;
+        if let Ok(canonical) = bundle.canonicalize()
+            && let Some(bundle_str) = canonical.to_str()
+            && !config.apps[1..].iter().any(|item| item.app_path == bundle_str)
+        {
+            config.apps[index].app_path = bundle_str.to_string();
+        }
+        cleared
+    } else {
+        let app_path = config.apps[index].app_path.clone();
+        clear_custom_icon(&app_path)?
+    };
     config.apps[index].last_applied_icon_id = None;
     config.apps[index].last_applied_at = None;
     store.save(&config)?;
     if config.apps[index].icons != saved_icons {
-        return Err(StoreError::new(
-            "UNKNOWN_ERROR",
+        return Err(AppError::new(
+            ErrorCode::UnknownError,
             "恢复后的图标库发生了意外变化。",
         ));
     }
@@ -509,17 +789,29 @@ pub struct BatchProgress {
     pub status: String,
 }
 
+#[cfg(test)]
 pub fn apply_all_selected_icons<F>(
     store: &IconStore,
+    on_progress: F,
+) -> Result<BatchApplyResult, AppError>
+where
+    F: FnMut(BatchProgress),
+{
+    apply_all_selected_icons_with_bundle(store, None, on_progress)
+}
+
+pub(crate) fn apply_all_selected_icons_with_bundle<F>(
+    store: &IconStore,
+    current_bundle: Option<&Path>,
     mut on_progress: F,
-) -> Result<BatchApplyResult, StoreError>
+) -> Result<BatchApplyResult, AppError>
 where
     F: FnMut(BatchProgress),
 {
     let _batch_guard = match BATCH_APPLY_LOCK.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => {
-            return Err(StoreError::new("BUSY", "批量应用正在进行。"));
+            return Err(AppError::new(ErrorCode::Busy, "批量应用正在进行。"));
         }
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
@@ -535,8 +827,17 @@ where
                 code: "SKIPPED".to_string(),
                 message: "没有选中图标，已跳过。".to_string(),
             }
+        } else if app.is_self && current_bundle.is_none() {
+            BatchItemResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                status: "skipped".to_string(),
+                code: "SKIPPED".to_string(),
+                message: "开发模式无 .app 应用包，已跳过。请在打包后的 Icon Manager.app 中应用。"
+                    .to_string(),
+            }
         } else {
-            match apply_selected_icon(store, &app.id) {
+            match apply_selected_icon_with_bundle(store, &app.id, current_bundle) {
                 Ok(result) => BatchItemResult {
                     app_id: app.id.clone(),
                     app_name: app.name.clone(),
@@ -548,7 +849,7 @@ where
                     app_id: app.id.clone(),
                     app_name: app.name.clone(),
                     status: "failed".to_string(),
-                    code: error.code,
+                    code: error.code.as_str().to_string(),
                     message: error.message,
                 },
             }
@@ -570,13 +871,13 @@ where
     })
 }
 
-fn now_rfc3339() -> Result<String, StoreError> {
+fn now_rfc3339() -> Result<String, AppError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
-        .map_err(|_| StoreError::new("UNKNOWN_ERROR", "无法记录应用时间。"))
+        .map_err(|_| AppError::new(ErrorCode::UnknownError, "无法记录应用时间。"))
 }
 
-pub fn preview_icon(store: &IconStore, icon_id: &str) -> Result<IconPreview, StoreError> {
+pub fn preview_icon(store: &IconStore, icon_id: &str) -> Result<IconPreview, AppError> {
     let config = store.load()?;
     let Some(icon) = config
         .apps
@@ -584,11 +885,9 @@ pub fn preview_icon(store: &IconStore, icon_id: &str) -> Result<IconPreview, Sto
         .flat_map(|app| app.icons.iter())
         .find(|icon| icon.id == icon_id)
     else {
-        return Err(StoreError::new("TARGET_NOT_FOUND", "找不到要预览的图标。"));
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要预览的图标。"));
     };
-    let bytes = std::fs::read(store.icon_file(&icon.stored_file_name)?)?;
-    let preview = preview_png_bytes(&bytes)
-        .map_err(|error| StoreError::new(error.code.as_str(), error.message))?;
+    let preview = store.read_or_generate_thumbnail(&icon.stored_file_name)?;
     Ok(IconPreview {
         icon_id: icon.id.clone(),
         name: icon.name.clone(),
@@ -622,12 +921,11 @@ fn builtin_icon_root<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
 fn list_builtin_previews(
     root: &Path,
     bundle_id: &str,
-) -> Result<Vec<BuiltinIconPreview>, StoreError> {
+) -> Result<Vec<BuiltinIconPreview>, AppError> {
     let mut previews = Vec::new();
     for file in matching_icons(root, bundle_id)? {
         let bytes = std::fs::read(&file.path)?;
-        let preview = preview_png_bytes(&bytes)
-            .map_err(|error| StoreError::new(error.code.as_str(), error.message))?;
+        let preview = preview_png_bytes(&bytes)?;
         previews.push(BuiltinIconPreview {
             name: file.name,
             format: file.format.to_string(),
@@ -642,7 +940,7 @@ fn append_builtin_icons(
     root: &Path,
     bundle_id: &str,
     imported: &mut Vec<IconEntry>,
-) -> Result<(), StoreError> {
+) -> Result<(), AppError> {
     for file in matching_icons(root, bundle_id)? {
         match store.import_icon(&file.path, Some(&file.name)) {
             Ok(icon) => imported.push(icon),
@@ -662,7 +960,7 @@ fn append_builtin_icons(
     Ok(())
 }
 
-fn import_drafts(store: &IconStore, icons: &[IconDraft]) -> Result<Vec<IconEntry>, StoreError> {
+fn import_drafts(store: &IconStore, icons: &[IconDraft]) -> Result<Vec<IconEntry>, AppError> {
     let mut imported = Vec::new();
     for draft in icons {
         let Some(source) = draft.source_path.as_deref() else {
@@ -671,9 +969,9 @@ fn import_drafts(store: &IconStore, icons: &[IconDraft]) -> Result<Vec<IconEntry
                 .map(|icon: &IconEntry| icon.stored_file_name.clone())
                 .collect::<Vec<_>>();
             rollback_imported(store, &imported_names);
-            return Err(StoreError::new("INVALID_IMAGE", "新图标缺少文件。"));
+            return Err(AppError::new(ErrorCode::InvalidImage, "新图标缺少文件。"));
         };
-        match store.import_png(Path::new(source), Some(&draft.name)) {
+        match store.import_icon(Path::new(source), Some(&draft.name)) {
             Ok(icon) => imported.push(icon),
             Err(error) => {
                 rollback_imported(
@@ -696,8 +994,8 @@ fn rollback_imported(store: &IconStore, file_names: &[String]) {
     }
 }
 
-fn duplicate_app() -> StoreError {
-    StoreError::new("DUPLICATE_APP", "这个应用路径已经在列表中。")
+fn duplicate_app() -> AppError {
+    AppError::new(ErrorCode::DuplicateApp, "这个应用路径已经在列表中。")
 }
 
 fn normalized_name(requested: &str, fallback: &str) -> String {
@@ -873,7 +1171,7 @@ mod tests {
             }],
         )
         .unwrap_err();
-        assert_eq!(duplicate.code, "DUPLICATE_APP");
+        assert_eq!(duplicate.code, ErrorCode::DuplicateApp);
         assert_eq!(list_apps(&store).unwrap().len(), 1);
 
         let moved = write_app(&files.0, "Moved", "app.moved.test");
@@ -974,7 +1272,7 @@ mod tests {
 
         fs::remove_dir_all(&created.app_path).unwrap();
         let missing = apply_selected_icon(&store, &created.id).unwrap_err();
-        assert_ne!(missing.code, "OK");
+        assert_ne!(missing.code.as_str(), "OK");
         assert!(list_apps(&store).unwrap()[0].last_applied_icon_id.is_none());
 
         let restored = write_app(&files.0, "Sample", "app.sample.test");
@@ -998,7 +1296,7 @@ mod tests {
 
         let unknown =
             apply_selected_icon(&store, "99999999-9999-4999-8999-999999999999").unwrap_err();
-        assert_eq!(unknown.code, "TARGET_NOT_FOUND");
+        assert_eq!(unknown.code, ErrorCode::TargetNotFound);
     }
 
     #[test]
@@ -1025,7 +1323,7 @@ mod tests {
 
         fs::remove_dir_all(&created.app_path).unwrap();
         let missing = restore_default_icon(&store, &created.id).unwrap_err();
-        assert_eq!(missing.code, "TARGET_NOT_FOUND");
+        assert_eq!(missing.code, ErrorCode::TargetNotFound);
         assert!(list_apps(&store).unwrap()[0].last_applied_icon_id.is_some());
         assert_eq!(fs::read(&icon_file).unwrap(), icon_bytes);
 
@@ -1057,7 +1355,7 @@ mod tests {
         );
         assert_eq!(
             app_system_icon(&store, "unknown").unwrap_err().code,
-            "TARGET_NOT_FOUND"
+            ErrorCode::TargetNotFound
         );
     }
 
@@ -1143,8 +1441,7 @@ mod tests {
         let builtin = files.0.join("builtin");
         fs::create_dir_all(builtin.join("kitty")).unwrap();
         write_png(&builtin.join("kitty").join("custom.png"));
-        let icns = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources/builtin-icons/kitty/kitty-light13.icns");
+        let icns = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("icons/icon.icns");
         fs::copy(icns, builtin.join("kitty").join("light.icns")).unwrap();
         fs::write(builtin.join("kitty").join("notes.txt"), b"not an icon").unwrap();
 
@@ -1209,5 +1506,289 @@ mod tests {
         let saved = list_apps(&store).unwrap();
         assert_eq!(saved.len(), 1);
         assert!(saved[0].icons.is_empty());
+    }
+
+    #[test]
+    fn initializes_self_entry_once_at_index_zero_and_syncs_bundle_path() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/builtin-icons");
+
+        // First initialization in dev mode creates self entry with all 11 icons, unselected.
+        let initial = ensure_self_entry(&store, Some(&builtin), None).unwrap();
+        assert_eq!(initial.apps.len(), 1);
+        let self_app = &initial.apps[0];
+        assert!(self_app.is_self);
+        assert_eq!(self_app.name, SELF_APP_NAME);
+        assert_eq!(self_app.bundle_id.as_deref(), Some(SELF_BUNDLE_ID));
+        assert_eq!(self_app.app_path, "");
+        assert_eq!(self_app.icons.len(), 11);
+        assert!(self_app.selected_icon_id.is_none());
+        assert!(self_app.last_applied_icon_id.is_none());
+
+        // User edits self icons; subsequent ensure_self_entry must not overwrite or re-import.
+        let kept_id = self_app.icons[0].id.clone();
+        let updated = update_app(
+            &store,
+            &self_app.id,
+            Path::new(""),
+            &[IconDraft {
+                existing_id: Some(kept_id.clone()),
+                source_path: None,
+                name: "主印".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(updated.icons.len(), 1);
+        assert_eq!(updated.icons[0].name, "主印");
+        assert!(updated.selected_icon_id.is_none());
+
+        let mut legacy = store.load().unwrap();
+        legacy.apps[0].bundle_id = Some(LEGACY_SELF_BUNDLE_ID.to_string());
+        store.save(&legacy).unwrap();
+        let migrated = ensure_self_entry(&store, Some(&builtin), None).unwrap();
+        assert_eq!(migrated.apps[0], updated);
+        assert_eq!(store.load().unwrap(), migrated);
+
+        let bundle_a = write_app(&files.0, "Icon Manager", SELF_BUNDLE_ID);
+        let synced_a = ensure_self_entry(&store, Some(&builtin), Some(&bundle_a)).unwrap();
+        assert_eq!(synced_a.apps[0].icons.len(), 1);
+        assert_eq!(synced_a.apps[0].icons[0].name, "主印");
+        assert_eq!(
+            synced_a.apps[0].app_path,
+            bundle_a.canonicalize().unwrap().to_str().unwrap()
+        );
+
+        // Moving the .app bundle updates app_path dynamically.
+        let moved_dir = files.0.join("Applications");
+        fs::create_dir_all(&moved_dir).unwrap();
+        let bundle_b = write_app(&moved_dir, "Icon Manager", SELF_BUNDLE_ID);
+        let synced_b = ensure_self_entry(&store, Some(&builtin), Some(&bundle_b)).unwrap();
+        assert_eq!(
+            synced_b.apps[0].app_path,
+            bundle_b.canonicalize().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn migrating_v3_prepends_self_entry_and_leaves_corrupt_or_future_config_untouched() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/builtin-icons");
+
+        let kitty = write_app(&files.0, "Kitty", "net.kovidgoyal.kitty");
+        let kitty_png = files.0.join("kitty.png");
+        write_png(&kitty_png);
+        let created = create_app(
+            &store,
+            &kitty,
+            &[IconDraft {
+                existing_id: None,
+                source_path: Some(kitty_png.to_str().unwrap().to_string()),
+                name: "Kitty".to_string(),
+            }],
+        )
+        .unwrap();
+
+        // Downgrade on-disk JSON to v3 format (without dockRingStyle / isSelf).
+        let mut v3 = serde_json::to_value(store.load().unwrap()).unwrap();
+        v3["schemaVersion"] = 3.into();
+        v3["dockDisplayMode"] = "ball".into();
+        v3["dockPosition"] = serde_json::json!({"centerX": 300, "bottomY": 40});
+        v3.as_object_mut().unwrap().remove("dockRingStyle");
+        v3["apps"][0].as_object_mut().unwrap().remove("isSelf");
+        let config_path = root.0.join("config.json");
+        fs::write(&config_path, serde_json::to_vec(&v3).unwrap()).unwrap();
+
+        let migrated = ensure_self_entry(&store, Some(&builtin), None).unwrap();
+        assert_eq!(migrated.schema_version, crate::model::CURRENT_SCHEMA_VERSION);
+        assert!(migrated.fullscreen_overlay);
+        assert!(migrated.snippets.is_empty());
+        assert_eq!(migrated.dock_display_mode, crate::model::DockDisplayMode::Ball);
+        assert_eq!(
+            migrated.dock_ring_style,
+            crate::model::DockRingStyle::Astrolabe
+        );
+        assert_eq!(migrated.apps.len(), 2);
+        assert!(migrated.apps[0].is_self);
+        assert_eq!(migrated.apps[1].id, created.id);
+        assert!(!migrated.apps[1].is_self);
+
+        // Corrupt and future (> 4) configs must never be overwritten or pollute icons/.
+        let icons_before = fs::read_dir(store.icons_dir()).unwrap().count();
+        let corrupt = b"{broken-v4";
+        fs::write(&config_path, corrupt).unwrap();
+        assert!(ensure_self_entry(&store, Some(&builtin), None).is_err());
+        assert_eq!(fs::read(&config_path).unwrap(), corrupt);
+
+        let future = br#"{"schemaVersion": 5, "apps": []}"#;
+        fs::write(&config_path, future).unwrap();
+        assert_eq!(
+            ensure_self_entry(&store, Some(&builtin), None)
+                .unwrap_err()
+                .code,
+            ErrorCode::ConfigUnsupported
+        );
+        assert_eq!(fs::read(&config_path).unwrap(), future);
+        assert_eq!(fs::read_dir(store.icons_dir()).unwrap().count(), icons_before);
+    }
+
+    #[test]
+    fn enforces_self_entry_write_protections_across_delete_rebind_create_and_reorder() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/builtin-icons");
+
+        let config = ensure_self_entry(&store, Some(&builtin), None).unwrap();
+        let self_app = config.apps[0].clone();
+
+        // Cannot delete self.
+        assert_eq!(
+            delete_app(&store, &self_app.id).unwrap_err().code,
+            ErrorCode::InvalidApp
+        );
+
+        // Cannot rebind self to another .app.
+        let other = write_app(&files.0, "Other", "app.other.test");
+        let kept_draft = IconDraft {
+            existing_id: Some(self_app.icons[0].id.clone()),
+            source_path: None,
+            name: self_app.icons[0].name.clone(),
+        };
+        assert_eq!(
+            update_app(&store, &self_app.id, &other, std::slice::from_ref(&kept_draft))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidApp
+        );
+
+        // Both release and development builds are managed by the pinned self entry.
+        let self_copy = write_app(&files.0, "Icon Manager Copy", SELF_BUNDLE_ID);
+        assert_eq!(describe_app(&self_copy).unwrap_err().code, ErrorCode::InvalidApp);
+        assert_eq!(
+            create_app(&store, &self_copy, &[]).unwrap_err().code,
+            ErrorCode::InvalidApp
+        );
+        let legacy_copy = write_app(&files.0, "Icon Manager Legacy", LEGACY_SELF_BUNDLE_ID);
+        assert_eq!(
+            describe_app(&legacy_copy).unwrap_err().code,
+            ErrorCode::InvalidApp
+        );
+
+        // Add two normal apps and test reorder protections.
+        let first = create_app(&store, &other, &[]).unwrap();
+        let second_path = write_app(&files.0, "Second", "app.second.test");
+        let second = create_app(&store, &second_path, &[]).unwrap();
+
+        // Reordering with only non-self IDs keeps self pinned at index 0.
+        let reordered = reorder_apps(&store, &[second.id.clone(), first.id.clone()]).unwrap();
+        assert_eq!(reordered.len(), 3);
+        assert!(reordered[0].is_self);
+        assert_eq!(reordered[1].id, second.id);
+        assert_eq!(reordered[2].id, first.id);
+
+        // Passing self ID at index 0 also succeeds.
+        let reordered_again =
+            reorder_apps(&store, &[self_app.id.clone(), first.id.clone(), second.id.clone()])
+                .unwrap();
+        assert_eq!(reordered_again[0].id, self_app.id);
+        assert_eq!(reordered_again[1].id, first.id);
+        assert_eq!(reordered_again[2].id, second.id);
+
+        // Moving self out of index 0 is rejected.
+        assert_eq!(
+            reorder_apps(&store, &[first.id.clone(), self_app.id, second.id])
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidApp
+        );
+    }
+
+    #[test]
+    fn self_apply_and_restore_handle_dev_skip_and_packaged_bundle_safely() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/builtin-icons");
+
+        let config = ensure_self_entry(&store, Some(&builtin), None).unwrap();
+        let self_id = config.apps[0].id.clone();
+        let icon_id = config.apps[0].icons[0].id.clone();
+        select_icon(&store, &self_id, &icon_id).unwrap();
+
+        // Dev mode (no .app bundle): single apply & restore safely fail without recording success.
+        assert_eq!(
+            apply_selected_icon_with_bundle(&store, &self_id, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidApp
+        );
+        assert_eq!(
+            restore_default_icon_with_bundle(&store, &self_id, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidApp
+        );
+        assert!(list_apps(&store).unwrap()[0].last_applied_icon_id.is_none());
+        assert!(
+            app_system_icon_with_bundle(&store, &self_id, None)
+                .unwrap()
+                .starts_with("data:image/png;base64,iVBOR")
+        );
+
+        // Batch apply skips self in dev mode while applying other valid apps.
+        let other = write_app(&files.0, "Other", "app.other.test");
+        let other_png = files.0.join("other.png");
+        write_png(&other_png);
+        let other_app = create_app(
+            &store,
+            &other,
+            &[IconDraft {
+                existing_id: None,
+                source_path: Some(other_png.to_str().unwrap().to_string()),
+                name: "Other".to_string(),
+            }],
+        )
+        .unwrap();
+        let batch_dev = apply_all_selected_icons_with_bundle(&store, None, |_| {}).unwrap();
+        assert_eq!(batch_dev.total, 2);
+        assert_eq!(batch_dev.succeeded, 1);
+        assert_eq!(batch_dev.skipped, 1);
+        assert_eq!(batch_dev.failed, 0);
+        assert_eq!(batch_dev.items[0].app_id, self_id);
+        assert_eq!(batch_dev.items[0].status, "skipped");
+        assert_eq!(batch_dev.items[1].app_id, other_app.id);
+        assert_eq!(batch_dev.items[1].status, "success");
+
+        // Packaged mode (valid temp .app): apply and restore succeed without touching Contents/Info.plist.
+        let self_bundle = write_app(&files.0, "Icon Manager", SELF_BUNDLE_ID);
+        let plist_path = self_bundle.join("Contents").join("Info.plist");
+        let plist_before = fs::read(&plist_path).unwrap();
+
+        let applied = apply_selected_icon_with_bundle(&store, &self_id, Some(&self_bundle)).unwrap();
+        assert!(applied.success);
+        let after_apply = list_apps(&store).unwrap();
+        assert_eq!(
+            after_apply[0].last_applied_icon_id.as_deref(),
+            Some(icon_id.as_str())
+        );
+        assert!(after_apply[0].last_applied_at.is_some());
+        assert_eq!(fs::read(&plist_path).unwrap(), plist_before);
+        assert!(
+            app_system_icon_with_bundle(&store, &self_id, Some(&self_bundle))
+                .unwrap()
+                .starts_with("data:image/png;base64,iVBOR")
+        );
+
+        let restored = restore_default_icon_with_bundle(&store, &self_id, Some(&self_bundle)).unwrap();
+        assert!(restored.success);
+        let after_restore = list_apps(&store).unwrap();
+        assert!(after_restore[0].last_applied_icon_id.is_none());
+        assert!(after_restore[0].last_applied_at.is_none());
+        assert_eq!(after_restore[0].icons.len(), 11);
+        assert_eq!(fs::read(&plist_path).unwrap(), plist_before);
     }
 }

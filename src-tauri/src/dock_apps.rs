@@ -16,8 +16,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::catalog::describe_app;
+use crate::error::{AppError, ErrorCode};
 use crate::model::AppEntry;
-use crate::storage::{IconStore, StoreError};
+use crate::storage::IconStore;
 
 const RUNNING_CHANGED: &str = "dock-running-changed";
 
@@ -152,11 +153,11 @@ fn match_running<'a>(
     }
 }
 
-fn saved_path(app: &AppEntry) -> Result<PathBuf, StoreError> {
+fn saved_path(app: &AppEntry) -> Result<PathBuf, AppError> {
     let path = Path::new(&app.app_path);
     let invalid = || {
-        StoreError::new(
-            "DOCK_TARGET_INVALID",
+        AppError::new(
+            ErrorCode::DockTargetInvalid,
             "应用位置已失效或发生变化，请在图标管理中重新选择该应用。",
         )
     };
@@ -188,11 +189,12 @@ pub struct DockAppStatus {
 }
 
 #[tauri::command]
-pub fn dock_running_apps(app: AppHandle) -> Result<Vec<DockAppStatus>, StoreError> {
+pub fn dock_running_apps(app: AppHandle) -> Result<Vec<DockAppStatus>, AppError> {
     let apps = IconStore::open_for_app(&app)?.load()?.apps;
     Ok(dispatch2::run_on_main(move |_| {
         let snapshot = running_snapshot(&NSWorkspace::sharedWorkspace());
         apps.into_iter()
+            .filter(|app| !app.is_self)
             .map(|app| {
                 let status = match saved_path(&app) {
                     Ok(path) => match match_running(
@@ -272,16 +274,8 @@ fn paths_match(left: &Path, right: &Path) -> bool {
 pub async fn launch_dock_app(
     app: AppHandle,
     app_id: String,
-) -> Result<DockLaunchResult, StoreError> {
+) -> Result<DockLaunchResult, AppError> {
     let (sender, mut receiver) = tauri::async_runtime::channel(1);
-    let timeout = sender.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        let _ = timeout.try_send(Err(StoreError::new(
-            "DOCK_OPEN_FAILED",
-            "系统没有及时打开该应用。",
-        )));
-    });
     let handle = app.clone();
     app.run_on_main_thread(move || {
         // Lookup and revalidate the registered target on the thread that will launch it.
@@ -292,8 +286,14 @@ pub async fn launch_dock_app(
                 .iter()
                 .find(|app| app.id == app_id)
                 .ok_or_else(|| {
-                    StoreError::new("TARGET_NOT_FOUND", "找不到这条管理记录，请重新添加应用。")
+                    AppError::new(ErrorCode::TargetNotFound, "找不到这条管理记录，请重新添加应用。")
                 })?;
+            if entry.is_self {
+                return Err(AppError::new(
+                    ErrorCode::DockTargetInvalid,
+                    "Icon Manager 自身不通过程序坞槽位打开。",
+                ));
+            }
             let path = saved_path(entry)?;
             start_or_activate(entry, path, sender.clone())
         })();
@@ -301,15 +301,15 @@ pub async fn launch_dock_app(
             let _ = sender.try_send(Err(error));
         }
     })
-    .map_err(|_| StoreError::new("DOCK_OPEN_FAILED", "无法请求系统打开该应用。"))?;
+    .map_err(|_| AppError::new(ErrorCode::DockOpenFailed, "无法请求系统打开该应用。"))?;
     receiver
         .recv()
         .await
-        .unwrap_or_else(|| Err(StoreError::new("DOCK_OPEN_FAILED", "未能确认应用已打开。")))
+        .unwrap_or_else(|| Err(AppError::new(ErrorCode::DockOpenFailed, "未能确认应用已打开。")))
 }
 
 #[tauri::command]
-pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), StoreError> {
+pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), AppError> {
     dispatch2::run_on_main(move |_| {
         let config = IconStore::open_for_app(&app)?.load()?;
         let entry = config
@@ -317,8 +317,14 @@ pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), 
             .iter()
             .find(|app| app.id == app_id)
             .ok_or_else(|| {
-                StoreError::new("TARGET_NOT_FOUND", "找不到这条管理记录，请重新添加应用。")
+                AppError::new(ErrorCode::TargetNotFound, "找不到这条管理记录，请重新添加应用。")
             })?;
+        if entry.is_self {
+            return Err(AppError::new(
+                ErrorCode::DockQuitFailed,
+                "不能通过程序坞右键菜单退出 Icon Manager。",
+            ));
+        }
         let path = saved_path(entry)?;
         let workspace = NSWorkspace::sharedWorkspace();
         let snapshot = running_snapshot(&workspace);
@@ -329,11 +335,11 @@ pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), 
         );
         let Match::Running(index) = found else {
             return Err(match found {
-                Match::Unknown => StoreError::new(
-                    "DOCK_MATCH_UNKNOWN",
+                Match::Unknown => AppError::new(
+                    ErrorCode::DockMatchUnknown,
                     "无法确认正在运行的是哪个应用副本，已取消退出。",
                 ),
-                _ => StoreError::new("DOCK_QUIT_FAILED", "这个应用没有在运行。"),
+                _ => AppError::new(ErrorCode::DockQuitFailed, "这个应用没有在运行。"),
             });
         };
         let running = &snapshot[index].1;
@@ -345,8 +351,8 @@ pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), 
         if sent {
             Ok(())
         } else {
-            Err(StoreError::new(
-                "DOCK_QUIT_FAILED",
+            Err(AppError::new(
+                ErrorCode::DockQuitFailed,
                 if force {
                     "无法强制退出该应用。"
                 } else {
@@ -382,7 +388,7 @@ fn open_registered(
     workspace: &NSWorkspace,
     entry: &AppEntry,
     path: PathBuf,
-    sender: tauri::async_runtime::Sender<Result<DockLaunchResult, StoreError>>,
+    sender: tauri::async_runtime::Sender<Result<DockLaunchResult, AppError>>,
     new_instance: bool,
     reopen_pid: Option<i32>,
     action: DockLaunchAction,
@@ -400,8 +406,8 @@ fn open_registered(
         move |opened: *mut NSRunningApplication, error: *mut NSError| {
             // AppKit owns both objects during the completion handler.
             let result = if let Some(error) = unsafe { error.as_ref() } {
-                Err(StoreError::new(
-                    "DOCK_OPEN_FAILED",
+                Err(AppError::new(
+                    ErrorCode::DockOpenFailed,
                     format!("无法打开应用：{}", error.localizedDescription()),
                 ))
             } else if unsafe { opened.as_ref() }
@@ -410,8 +416,8 @@ fn open_registered(
             {
                 Ok(DockLaunchResult { action })
             } else {
-                Err(StoreError::new(
-                    "DOCK_OPEN_FAILED",
+                Err(AppError::new(
+                    ErrorCode::DockOpenFailed,
                     "系统未返回所选路径的应用实例。",
                 ))
             };
@@ -428,8 +434,8 @@ fn open_registered(
 fn start_or_activate(
     entry: &AppEntry,
     path: PathBuf,
-    sender: tauri::async_runtime::Sender<Result<DockLaunchResult, StoreError>>,
-) -> Result<(), StoreError> {
+    sender: tauri::async_runtime::Sender<Result<DockLaunchResult, AppError>>,
+) -> Result<(), AppError> {
     let workspace = NSWorkspace::sharedWorkspace();
     let snapshot = running_snapshot(&workspace);
     let identities = snapshot.iter().map(|(identity, _)| identity);
@@ -445,14 +451,14 @@ fn start_or_activate(
     };
     let plan = launch_plan(found, active, other_copy);
     match plan {
-        LaunchPlan::Rejected => Err(StoreError::new(
-            "DOCK_MATCH_UNKNOWN",
+        LaunchPlan::Rejected => Err(AppError::new(
+            ErrorCode::DockMatchUnknown,
             "无法确认正在运行的是哪个应用副本，请核对应用位置后重试。",
         )),
         LaunchPlan::AlreadyFront | LaunchPlan::Activate => {
             let Match::Running(index) = found else {
-                return Err(StoreError::new(
-                    "DOCK_ACTIVATION_FAILED",
+                return Err(AppError::new(
+                    ErrorCode::DockActivationFailed,
                     "无法将该应用切到前台。",
                 ));
             };

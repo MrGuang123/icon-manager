@@ -3,24 +3,34 @@ use std::sync::Mutex;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
-use objc2::{MainThreadMarker, ffi, msg_send, sel};
+use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, ffi, msg_send, sel};
 use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSEvent, NSScreen, NSStatusWindowLevel,
-    NSWindow, NSWindowCollectionBehavior,
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSEvent, NSPanel, NSResponder, NSScreen,
+    NSStatusWindowLevel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::NSArray;
-use objc2_foundation::{NSNotificationCenter, NSOperationQueue, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSArray, NSNotificationCenter, NSObject, NSOperationQueue, NSPoint, NSRect, NSSize,
+};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, async_runtime};
 
-use crate::model::{DockDisplayMode, DockPosition};
-use crate::storage::{IconStore, StoreError};
+use crate::error::{AppError, ErrorCode};
+use crate::model::{DockDisplayMode, DockPosition, DockRingStyle};
+use crate::storage::IconStore;
 
 pub const DOCK_LABEL: &str = "dock";
+pub const DOCK_CONTEXT_ACTION_EVENT: &str = "dock-context-action";
 const DOCK_HEIGHT: f64 = 124.0;
-const BALL_SIZE: f64 = 84.0;
-/// Gear badge center, down and right from the ball center. Matches the collapsed badge.
-const GEAR_OFFSET: f64 = 25.0;
+const BALL_SIZE: f64 = 104.0;
+const CENTER_BALL_SIZE: f64 = 72.0;
+const RING_ICON: f64 = 64.0;
+const DOCK_ICON: f64 = 46.0;
+const INNER_ICON_RATIO: f64 = 0.70;
+const DOCK_SLOT_WIDTH: f64 = 60.0;
+const DOCK_SLOT_GAP: f64 = 4.0;
+const DOCK_SLOT_STRIDE: f64 = DOCK_SLOT_WIDTH + DOCK_SLOT_GAP;
 const SCREEN_MARGIN: f64 = 12.0;
 const PANEL_WIDTH: f64 = 780.0;
 const PANEL_HEIGHT: f64 = 580.0;
@@ -72,40 +82,126 @@ struct RingPoint {
     y: f64,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RingSlot {
+    x: f64,
+    y: f64,
+    ring: usize,
+    slot_index: usize,
+    ring_count: usize,
+    radius: f64,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DockMetrics {
+    pub dock_height: f64,
+    pub ball_wrap_size: f64,
+    pub center_size: f64,
+    pub ring_icon: f64,
+    pub dock_icon: f64,
+    pub inner_icon_ratio: f64,
+    pub dock_slot_width: f64,
+    pub dock_slot_gap: f64,
+}
+
+fn dock_metrics() -> DockMetrics {
+    DockMetrics {
+        dock_height: DOCK_HEIGHT,
+        ball_wrap_size: BALL_SIZE,
+        center_size: CENTER_BALL_SIZE,
+        ring_icon: RING_ICON,
+        dock_icon: DOCK_ICON,
+        inner_icon_ratio: INNER_ICON_RATIO,
+        dock_slot_width: DOCK_SLOT_WIDTH,
+        dock_slot_gap: DOCK_SLOT_GAP,
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct DockLayout {
     view: DockView,
     dock: Surface,
     panel: Option<Surface>,
     #[serde(default)]
-    ring: Vec<RingPoint>,
+    ring: Vec<RingSlot>,
     #[serde(default)]
     center: Option<RingPoint>,
-    #[serde(default)]
-    gear: Option<RingPoint>,
+    metrics: DockMetrics,
 }
 
 #[derive(Default)]
 pub struct DockWindowState(Mutex<Option<DockLayout>>);
 
-fn window_error(error: tauri::Error) -> StoreError {
-    StoreError::new("DOCK_WINDOW_ERROR", format!("无法操作程序坞窗口：{error}"))
+fn window_error(error: tauri::Error) -> AppError {
+    AppError::new(ErrorCode::DockWindowError, format!("无法操作程序坞窗口：{error}"))
 }
 
-fn ensure_dock(window: &WebviewWindow) -> Result<(), StoreError> {
+fn ensure_dock(window: &WebviewWindow) -> Result<(), AppError> {
     if window.label() != DOCK_LABEL {
-        return Err(StoreError::new(
-            "DOCK_WINDOW_ERROR",
+        return Err(AppError::new(
+            ErrorCode::DockWindowError,
             "只能操作自有程序坞窗口。",
         ));
     }
     Ok(())
 }
 
-fn present_on_spaces(native: &NSWindow) {
-    // Status level and these behaviors keep a normal window visible across desktop
-    // spaces and beside most fullscreen apps. A fullscreen app that takes over the
-    // display can still cover it.
+define_class!(
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "IconManagerDockPanel"]
+    struct DockPanel;
+
+    impl DockPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+fn panel_style_mask(current: NSWindowStyleMask, fullscreen_overlay: bool) -> NSWindowStyleMask {
+    if fullscreen_overlay {
+        current | NSWindowStyleMask::NonactivatingPanel
+    } else {
+        current & !NSWindowStyleMask::NonactivatingPanel
+    }
+}
+
+fn ensure_dock_panel(native: &NSWindow) -> Option<&NSPanel> {
+    if let Some(panel) = native.downcast_ref::<NSPanel>() {
+        return Some(panel);
+    }
+    // `NSPanel` adds no ivars beyond `NSWindow`, and zero-ivar `DockPanel` preserves `TaoWindow` layout.
+    unsafe {
+        ffi::object_setClass(
+            std::ptr::from_ref(native).cast_mut().cast::<AnyObject>(),
+            std::ptr::from_ref(DockPanel::class()),
+        );
+    }
+    native.downcast_ref::<NSPanel>()
+}
+
+fn present_on_spaces(native: &NSWindow, fullscreen_overlay: bool) {
+    if let Some(panel) = ensure_dock_panel(native) {
+        let target_mask = panel_style_mask(panel.styleMask(), fullscreen_overlay);
+        if target_mask != panel.styleMask() {
+            panel.setStyleMask(target_mask);
+        }
+        // Changing `floatingPanel` resets window level to NSFloatingWindowLevel, so set level below.
+        if panel.isFloatingPanel() != fullscreen_overlay {
+            panel.setFloatingPanel(fullscreen_overlay);
+        }
+        panel.setBecomesKeyOnlyIfNeeded(false);
+        panel.setWorksWhenModal(false);
+    }
     native.setHidesOnDeactivate(false);
     native.setLevel(NSStatusWindowLevel);
     native.setCollectionBehavior(
@@ -169,18 +265,28 @@ fn with_window<T>(
     window: &WebviewWindow,
     mtm: MainThreadMarker,
     f: impl FnOnce(&NSWindow, MainThreadMarker) -> T,
-) -> Result<T, StoreError> {
+) -> Result<T, AppError> {
     ensure_dock(window)?;
     let ptr = window.ns_window().map_err(window_error)?;
     // Tauri owns the NSWindow for this callback, which runs on the main thread.
     let native = unsafe { ptr.cast::<NSWindow>().as_ref() }
-        .ok_or_else(|| StoreError::new("DOCK_WINDOW_ERROR", "程序坞窗口尚未就绪。"))?;
+        .ok_or_else(|| AppError::new(ErrorCode::DockWindowError, "程序坞窗口尚未就绪。"))?;
     Ok(f(native, mtm))
 }
 
-pub fn setup(app: &AppHandle, window: &WebviewWindow) -> Result<(), StoreError> {
+pub fn initial_fullscreen_overlay(app: &AppHandle) -> bool {
+    IconStore::open_for_app(app)
+        .and_then(|store| store.load())
+        .map_or(true, |config| config.fullscreen_overlay)
+}
+
+pub fn setup(
+    app: &AppHandle,
+    window: &WebviewWindow,
+    fullscreen_overlay: bool,
+) -> Result<(), AppError> {
     let mtm = MainThreadMarker::new()
-        .ok_or_else(|| StoreError::new("DOCK_WINDOW_ERROR", "无法初始化程序坞窗口。"))?;
+        .ok_or_else(|| AppError::new(ErrorCode::DockWindowError, "无法初始化程序坞窗口。"))?;
     let view = match get_dock_display_mode(window.clone()) {
         Ok(DockDisplayMode::Ball) => DockView::Ball,
         _ => DockView::Dock,
@@ -193,7 +299,7 @@ pub fn setup(app: &AppHandle, window: &WebviewWindow) -> Result<(), StoreError> 
         enable_first_click(view);
     }
     with_window(window, mtm, |native, _| {
-        present_on_spaces(native);
+        present_on_spaces(native, fullscreen_overlay);
         native.orderFrontRegardless();
     })?;
 
@@ -226,12 +332,16 @@ fn layout(
     mtm: MainThreadMarker,
     view: DockView,
     preferred: Option<DockPosition>,
-) -> Result<DockLayout, StoreError> {
+) -> Result<DockLayout, AppError> {
     let config = IconStore::open_for_app(window.app_handle()).and_then(|store| store.load());
-    let (count, saved) = config.map_or((0, None), |config| {
-        (config.apps.len(), config.dock_position)
+    let (count, saved, fullscreen_overlay) = config.map_or((0, None, true), |config| {
+        (
+            config.apps.iter().filter(|app| !app.is_self).count(),
+            config.dock_position,
+            config.fullscreen_overlay,
+        )
     });
-    let desired_width = (112.0 + count as f64 * 58.0).max(264.0);
+    let desired_width = (112.0 + count as f64 * DOCK_SLOT_STRIDE).max(264.0);
     with_window(window, mtm, |native, mtm| {
         let screens = NSScreen::screens(mtm);
         let frames: Vec<_> = screens.iter().map(|screen| screen.visibleFrame()).collect();
@@ -242,12 +352,12 @@ fn layout(
             count,
             view,
         )
-        .ok_or_else(|| StoreError::new("DOCK_WINDOW_ERROR", "无法在当前显示器上调整程序坞。"))?;
+        .ok_or_else(|| AppError::new(ErrorCode::DockWindowError, "无法在当前显示器上调整程序坞。"))?;
         if frame != native.frame() {
             native.setFrame_display(frame, true);
         }
         // Resizing can leave the window at a normal level, which fullscreen spaces cover.
-        present_on_spaces(native);
+        present_on_spaces(native, fullscreen_overlay);
         *window
             .state::<DockWindowState>()
             .0
@@ -258,7 +368,7 @@ fn layout(
 }
 
 #[tauri::command]
-pub fn get_dock_display_mode(window: WebviewWindow) -> Result<DockDisplayMode, StoreError> {
+pub fn get_dock_display_mode(window: WebviewWindow) -> Result<DockDisplayMode, AppError> {
     ensure_dock(&window)?;
     Ok(IconStore::open_for_app(window.app_handle())?
         .load()?
@@ -269,30 +379,279 @@ pub fn get_dock_display_mode(window: WebviewWindow) -> Result<DockDisplayMode, S
 pub fn set_dock_display_mode(
     window: WebviewWindow,
     mode: DockDisplayMode,
-) -> Result<(), StoreError> {
+) -> Result<(), AppError> {
     ensure_dock(&window)?;
     let store = IconStore::open_for_app(window.app_handle())?;
     store.set_dock_display_mode(mode)
 }
 
 #[tauri::command]
-pub fn fit_dock_window(window: WebviewWindow, view: DockView) -> Result<DockLayout, StoreError> {
+pub fn get_dock_ring_style(window: WebviewWindow) -> Result<DockRingStyle, AppError> {
+    ensure_dock(&window)?;
+    Ok(IconStore::open_for_app(window.app_handle())?
+        .load()?
+        .dock_ring_style)
+}
+
+#[tauri::command]
+pub fn set_dock_ring_style(window: WebviewWindow, style: DockRingStyle) -> Result<(), AppError> {
+    ensure_dock(&window)?;
+    let store = IconStore::open_for_app(window.app_handle())?;
+    store.set_dock_ring_style(style)
+}
+
+#[tauri::command]
+pub fn get_fullscreen_overlay(window: WebviewWindow) -> Result<bool, AppError> {
+    ensure_dock(&window)?;
+    Ok(IconStore::open_for_app(window.app_handle())?
+        .load()?
+        .fullscreen_overlay)
+}
+
+#[tauri::command]
+pub fn set_fullscreen_overlay(window: WebviewWindow, enabled: bool) -> Result<(), AppError> {
+    ensure_dock(&window)?;
+    let store = IconStore::open_for_app(window.app_handle())?;
+    let previous = store.load()?.fullscreen_overlay;
+    store.set_fullscreen_overlay(enabled)?;
+    let window_for_main = window.clone();
+    let applied = dispatch2::run_on_main(move |mtm| -> Result<(), AppError> {
+        let policy = if enabled {
+            NSApplicationActivationPolicy::Accessory
+        } else {
+            NSApplicationActivationPolicy::Regular
+        };
+        if !NSApplication::sharedApplication(mtm).setActivationPolicy(policy) {
+            return Err(AppError::new(
+                ErrorCode::DockWindowError,
+                "系统未能切换全屏空间可见模式。",
+            ));
+        }
+        with_window(&window_for_main, mtm, |native, _| {
+            present_on_spaces(native, enabled);
+            if enabled {
+                native.orderOut(None);
+            }
+            native.orderFrontRegardless();
+        })?;
+        Ok(())
+    });
+    if let Err(error) = applied {
+        let _ = store.set_fullscreen_overlay(previous);
+        return Err(error);
+    }
+    if !enabled {
+        crate::catalog::sync_self_runtime_icon_if_applied(window.app_handle());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FocusMenuStatus {
+    Idle,
+    Running,
+    Paused,
+    Completed,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusMenuContext {
+    pub status: FocusMenuStatus,
+    #[serde(default)]
+    pub remaining_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContextMenuEntry {
+    Item {
+        id: &'static str,
+        label: String,
+        enabled: bool,
+    },
+    Separator,
+}
+
+fn sanitize_remaining_label(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > 12 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|character| character.is_ascii_digit() || character == ':')
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn build_context_menu_spec(ctx: &FocusMenuContext) -> Vec<ContextMenuEntry> {
+    let mut entries = Vec::new();
+    let label = sanitize_remaining_label(ctx.remaining_label.as_deref());
+    match ctx.status {
+        FocusMenuStatus::Idle => {
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:start:25",
+                label: "开始专注 · 25 分钟".to_string(),
+                enabled: true,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:start:45",
+                label: "开始专注 · 45 分钟".to_string(),
+                enabled: true,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:start:60",
+                label: "开始专注 · 60 分钟".to_string(),
+                enabled: true,
+            });
+        }
+        FocusMenuStatus::Running => {
+            let status_text = match label {
+                Some(remaining) => format!("专注中 · {remaining}"),
+                None => "专注进行中".to_string(),
+            };
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:status",
+                label: status_text,
+                enabled: false,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:toggle",
+                label: "暂停专注".to_string(),
+                enabled: true,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:stop",
+                label: "结束专注".to_string(),
+                enabled: true,
+            });
+        }
+        FocusMenuStatus::Paused => {
+            let status_text = match label {
+                Some(remaining) => format!("已暂停 · {remaining}"),
+                None => "专注已暂停".to_string(),
+            };
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:status",
+                label: status_text,
+                enabled: false,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:toggle",
+                label: "继续专注".to_string(),
+                enabled: true,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:stop",
+                label: "结束专注".to_string(),
+                enabled: true,
+            });
+        }
+        FocusMenuStatus::Completed => {
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:ack",
+                label: "确认护眼提醒".to_string(),
+                enabled: true,
+            });
+            entries.push(ContextMenuEntry::Item {
+                id: "dock:focus:start:25",
+                label: "再来一轮 · 25 分钟".to_string(),
+                enabled: true,
+            });
+        }
+    }
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(ContextMenuEntry::Item {
+        id: "dock:tab:tools",
+        label: "效率工具".to_string(),
+        enabled: true,
+    });
+    entries.push(ContextMenuEntry::Item {
+        id: "dock:tab:icons",
+        label: "图标设置".to_string(),
+        enabled: true,
+    });
+    entries.push(ContextMenuEntry::Item {
+        id: "dock:tab:general",
+        label: "通用设置".to_string(),
+        enabled: true,
+    });
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(ContextMenuEntry::Item {
+        id: "dock:quit",
+        label: "退出 Icon Manager".to_string(),
+        enabled: true,
+    });
+    entries
+}
+
+pub fn handle_context_menu_event(app: &AppHandle, menu_id: &str) {
+    if menu_id == "dock:quit" {
+        app.exit(0);
+        return;
+    }
+    let action = match menu_id {
+        "dock:focus:start:25" => "focus:start:25",
+        "dock:focus:start:45" => "focus:start:45",
+        "dock:focus:start:60" => "focus:start:60",
+        "dock:focus:toggle" => "focus:toggle",
+        "dock:focus:stop" => "focus:stop",
+        "dock:focus:ack" => "focus:ack",
+        "dock:tab:tools" => "tab:tools",
+        "dock:tab:icons" => "tab:icons",
+        "dock:tab:general" => "tab:general",
+        _ => return,
+    };
+    let _ = app.emit_to(DOCK_LABEL, DOCK_CONTEXT_ACTION_EVENT, action);
+}
+
+#[tauri::command]
+pub async fn show_dock_context_menu(
+    window: WebviewWindow,
+    focus: FocusMenuContext,
+) -> Result<(), AppError> {
+    ensure_dock(&window)?;
+    let entries = build_context_menu_spec(&focus);
+    async_runtime::spawn_blocking(move || -> Result<(), AppError> {
+        let mut builder = MenuBuilder::new(window.app_handle());
+        for entry in entries {
+            builder = match entry {
+                ContextMenuEntry::Separator => builder.separator(),
+                ContextMenuEntry::Item { id, label, enabled } => {
+                    let item = MenuItemBuilder::with_id(id, label)
+                        .enabled(enabled)
+                        .build(window.app_handle())
+                        .map_err(window_error)?;
+                    builder.item(&item)
+                }
+            };
+        }
+        let menu = builder.build().map_err(window_error)?;
+        window.popup_menu(&menu).map_err(window_error)
+    })
+    .await
+    .map_err(|error| AppError::new(ErrorCode::DockWindowError, format!("无法弹出快捷菜单：{error}")))?
+}
+
+#[tauri::command]
+pub fn quit_app(window: WebviewWindow) -> Result<(), AppError> {
+    ensure_dock(&window)?;
+    window.app_handle().exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn fit_dock_window(window: WebviewWindow, view: DockView) -> Result<DockLayout, AppError> {
     ensure_dock(&window)?;
     dispatch2::run_on_main(move |mtm| layout(&window, mtm, view, None))
 }
 
 #[tauri::command]
-pub fn dock_pointer_inside(window: WebviewWindow) -> Result<bool, StoreError> {
-    ensure_dock(&window)?;
-    dispatch2::run_on_main(move |mtm| {
-        with_window(&window, mtm, |native, _| {
-            contains(native.frame(), NSEvent::mouseLocation())
-        })
-    })
-}
-
-#[tauri::command]
-pub fn begin_dock_drag(window: WebviewWindow) -> Result<DockPosition, StoreError> {
+pub fn begin_dock_drag(window: WebviewWindow) -> Result<DockPosition, AppError> {
     ensure_dock(&window)?;
     dispatch2::run_on_main(move |mtm| {
         let position = with_window(&window, mtm, |native, _| {
@@ -304,7 +663,7 @@ pub fn begin_dock_drag(window: WebviewWindow) -> Result<DockPosition, StoreError
 }
 
 #[tauri::command]
-pub fn finish_dock_drag(window: WebviewWindow, start: DockPosition) -> Result<bool, StoreError> {
+pub fn finish_dock_drag(window: WebviewWindow, start: DockPosition) -> Result<bool, AppError> {
     ensure_dock(&window)?;
     dispatch2::run_on_main(move |mtm| {
         if NSEvent::pressedMouseButtons() & 1 != 0 {
@@ -343,90 +702,154 @@ fn dock_position(rect: NSRect) -> DockPosition {
     }
 }
 
-const RING_ICON: f64 = 64.0;
 const RING_PITCH: f64 = 100.0;
-const RING_MIN_RADIUS: f64 = 84.0;
-const RING_PAD: f64 = 22.0;
+/// Minimum spacing between icon centers when crowded. Keeps a small buffer above RING_ICON.
+const RING_MIN_PITCH: f64 = 66.0;
+const RING_MIN_RADIUS: f64 = 92.0;
+const RING_PAD: f64 = 38.0;
 
 struct RingGeometry {
     width: f64,
     height: f64,
     center: RingPoint,
-    gear: RingPoint,
-    apps: Vec<RingPoint>,
+    apps: Vec<RingSlot>,
 }
 
-fn ring_capacity(radius: f64) -> usize {
-    ((std::f64::consts::TAU * radius) / RING_PITCH)
-        .floor()
-        .max(1.0) as usize
+/// Minimum center-to-icon radius that clears the center Yin-Yang ball and outer bezel/flame.
+fn inner_clearance_radius() -> f64 {
+    let ball_clear = BALL_SIZE / 2.0 + RING_ICON / 2.0 + 4.0;
+    RING_MIN_RADIUS.max(ball_clear)
 }
 
-fn ring_radius_for(count: usize) -> f64 {
-    if count == 0 {
-        return RING_MIN_RADIUS;
+/// Maximum number of icons on a circle of `radius` such that every adjacent chord is >= `pitch`.
+fn ring_capacity_at(radius: f64, pitch: f64) -> usize {
+    if radius <= 0.0 || pitch <= 0.0 {
+        return 1;
     }
-    (count as f64 * RING_PITCH / std::f64::consts::TAU).max(RING_MIN_RADIUS)
+    let ratio = pitch / (2.0 * radius);
+    if ratio >= 1.0 {
+        return 1;
+    }
+    (std::f64::consts::PI / ratio.asin()).floor().max(1.0) as usize
 }
 
-fn place_arc(center: &RingPoint, radius: f64, count: usize, out: &mut Vec<RingPoint>) {
-    for index in 0..count {
-        let angle =
-            -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * index as f64 / count as f64;
-        out.push(RingPoint {
+/// Minimum circle radius that fits `count` icons with adjacent chord >= `pitch`.
+fn ring_radius_for_pitch(count: usize, pitch: f64, min_radius: f64) -> f64 {
+    if count <= 1 {
+        return min_radius;
+    }
+    let needed = pitch / (2.0 * (std::f64::consts::PI / count as f64).sin());
+    needed.max(min_radius)
+}
+
+fn place_arc(
+    center: &RingPoint,
+    radius: f64,
+    count: usize,
+    ring_index: usize,
+    out: &mut Vec<RingSlot>,
+) {
+    for slot_index in 0..count {
+        let angle = -std::f64::consts::FRAC_PI_2
+            + std::f64::consts::TAU * slot_index as f64 / count as f64;
+        out.push(RingSlot {
             x: center.x + radius * angle.cos(),
             y: center.y + radius * angle.sin(),
+            ring: ring_index,
+            slot_index,
+            ring_count: count,
+            radius,
         });
     }
 }
 
-fn gear_point(center: RingPoint) -> RingPoint {
-    RingPoint {
-        x: center.x + GEAR_OFFSET,
-        y: center.y + GEAR_OFFSET,
+/// Choose (outer_radius, inner_radius, outer_count) for two concentric rings without icon overlap.
+fn plan_two_rings(count: usize, max_radius: f64, min_inner: f64) -> (f64, f64, usize) {
+    // First try shrinking pitch within [RING_MIN_PITCH, RING_PITCH] while staying inside max_radius.
+    let mut best: Option<(f64, f64, usize)> = None;
+    let steps = 34;
+    for step in 0..=steps {
+        let t = step as f64 / steps as f64;
+        let pitch = RING_PITCH - (RING_PITCH - RING_MIN_PITCH) * t;
+        let outer = max_radius.max(min_inner + pitch);
+        if outer > max_radius + 0.01 {
+            continue;
+        }
+        let inner_max = outer - pitch;
+        if inner_max < min_inner {
+            continue;
+        }
+        let outer_cap = ring_capacity_at(outer, pitch);
+        let inner_cap = ring_capacity_at(inner_max, pitch);
+        if outer_cap + inner_cap >= count {
+            let outer_count = outer_cap.min(count - 1);
+            let rest = count - outer_count;
+            let inner = ring_radius_for_pitch(rest, pitch, min_inner).min(inner_max);
+            best = Some((outer, inner, outer_count));
+            break;
+        }
+    }
+    if let Some(plan) = best {
+        return plan;
+    }
+
+    // Still crowded even at RING_MIN_PITCH inside max_radius: expand outer radius until both
+    // rings fit all icons with >= RING_MIN_PITCH spacing and >= RING_MIN_PITCH radial separation.
+    let pitch = RING_MIN_PITCH;
+    let mut outer = max_radius.max(min_inner + pitch);
+    loop {
+        let inner_max = (outer - pitch).max(min_inner);
+        let outer_cap = ring_capacity_at(outer, pitch);
+        let inner_cap = ring_capacity_at(inner_max, pitch);
+        if outer_cap + inner_cap >= count {
+            let outer_count = outer_cap.min(count - 1);
+            let rest = count - outer_count;
+            let inner = ring_radius_for_pitch(rest, pitch, min_inner).min(inner_max);
+            return (outer, inner, outer_count);
+        }
+        outer += 2.0;
     }
 }
 
 fn ring_geometry(count: usize, max_span: f64) -> RingGeometry {
     if count == 0 {
+        let width = 240.0_f64.min(max_span.max(BALL_SIZE));
+        let height = 200.0_f64.min(max_span.max(BALL_SIZE));
         let center = RingPoint {
-            x: BALL_SIZE / 2.0,
-            y: BALL_SIZE / 2.0,
+            x: width / 2.0,
+            y: height / 2.0,
         };
         return RingGeometry {
-            width: BALL_SIZE,
-            height: BALL_SIZE,
+            width,
+            height,
             center,
-            gear: gear_point(center),
             apps: Vec::new(),
         };
     }
-    let max_radius = ((max_span - RING_PAD * 2.0 - RING_ICON) / 2.0).max(RING_MIN_RADIUS);
-    let wanted = ring_radius_for(count);
-    let (outer, inner, outer_count) = if wanted <= max_radius && ring_capacity(wanted) >= count {
-        (wanted.min(max_radius), None, count)
-    } else {
-        let outer = max_radius;
-        let outer_count = ring_capacity(outer).min(count);
-        let rest = count - outer_count;
-        let inner = (rest > 0).then(|| ring_radius_for(rest).min((outer - RING_PITCH).max(RING_ICON)));
-        (outer, inner, outer_count)
-    };
+    let min_inner = inner_clearance_radius();
+    let max_radius = ((max_span - RING_PAD * 2.0 - RING_ICON) / 2.0).max(min_inner);
+    let wanted = ring_radius_for_pitch(count, RING_PITCH, min_inner);
+    let (outer, inner, outer_count) =
+        if wanted <= max_radius && ring_capacity_at(wanted, RING_PITCH) >= count {
+            (wanted.min(max_radius), None, count)
+        } else {
+            let (outer, inner, outer_count) = plan_two_rings(count, max_radius, min_inner);
+            (outer, Some(inner), outer_count)
+        };
     let extent = outer + RING_ICON / 2.0 + RING_PAD;
     let center = RingPoint {
         x: extent,
         y: extent,
     };
     let mut apps = Vec::with_capacity(count);
-    place_arc(&center, outer, outer_count, &mut apps);
+    place_arc(&center, outer, outer_count, 0, &mut apps);
     if let Some(inner) = inner {
-        place_arc(&center, inner, count - outer_count, &mut apps);
+        place_arc(&center, inner, count - outer_count, 1, &mut apps);
     }
     RingGeometry {
         width: extent * 2.0,
         height: extent * 2.0,
         center,
-        gear: gear_point(center),
         apps,
     }
 }
@@ -505,7 +928,7 @@ fn dock_layout(
                 .map(|geometry| geometry.apps.clone())
                 .unwrap_or_default(),
             center: ring.as_ref().map(|geometry| geometry.center),
-            gear: ring.as_ref().map(|geometry| geometry.gear),
+            metrics: dock_metrics(),
         },
     ))
 }
@@ -634,12 +1057,9 @@ mod tests {
             dock_layout(&[screen], Some(&saved), 400.0, 4, DockView::Ring).unwrap();
         assert_eq!(layout.ring.len(), 4);
         let center = layout.center.unwrap();
-        let gear = layout.gear.unwrap();
         let (center_x, center_y) = point_on_screen(frame, &layout, center);
         assert!((center_x - f64::from(saved.center_x)).abs() < 1.0);
         assert!((center_y - (f64::from(saved.bottom_y) + BALL_SIZE / 2.0)).abs() < 1.0);
-        assert!((gear.x - center.x - GEAR_OFFSET).abs() < 0.1);
-        assert!((gear.y - center.y - GEAR_OFFSET).abs() < 0.1);
         assert!((center_x - (100.0 + 800.0)).abs() > 100.0);
 
         let edge = DockPosition {
@@ -663,17 +1083,111 @@ mod tests {
         assert_eq!(settings.dock.width, BALL_SIZE);
 
         let crowded = ring_geometry(28, 430.0);
-        assert!(crowded.apps.len() == 28);
-        let outer = crowded
-            .apps
-            .iter()
-            .map(|point| (point.y - crowded.center.y).hypot(point.x - crowded.center.x))
-            .fold(0.0_f64, f64::max);
-        let inner = crowded
-            .apps
-            .iter()
-            .map(|point| (point.y - crowded.center.y).hypot(point.x - crowded.center.x))
-            .fold(outer, f64::min);
-        assert!(outer - inner > 40.0);
+        assert_eq!(crowded.apps.len(), 28);
+        let outer_slots: Vec<_> = crowded.apps.iter().filter(|slot| slot.ring == 0).collect();
+        let inner_slots: Vec<_> = crowded.apps.iter().filter(|slot| slot.ring == 1).collect();
+        assert!(!outer_slots.is_empty() && !inner_slots.is_empty());
+        assert_eq!(outer_slots.len() + inner_slots.len(), 28);
+        for (i, slot) in outer_slots.iter().enumerate() {
+            assert_eq!(slot.slot_index, i);
+            assert_eq!(slot.ring_count, outer_slots.len());
+        }
+        for (i, slot) in inner_slots.iter().enumerate() {
+            assert_eq!(slot.slot_index, i);
+            assert_eq!(slot.ring_count, inner_slots.len());
+        }
+        let outer = outer_slots[0].radius;
+        let inner = inner_slots[0].radius;
+        assert!(outer - inner >= RING_ICON);
+        // Every pair of icons must stay at least RING_ICON apart, and none may overlap the
+        // center Yin-Yang ball.
+        for (i, a) in crowded.apps.iter().enumerate() {
+            let dist_center = (a.x - crowded.center.x).hypot(a.y - crowded.center.y);
+            assert!(
+                dist_center >= CENTER_BALL_SIZE / 2.0 + RING_ICON / 2.0,
+                "icon {i} overlaps center ball: dist={dist_center}"
+            );
+            for (j, b) in crowded.apps.iter().enumerate().skip(i + 1) {
+                let dist = (a.x - b.x).hypot(a.y - b.y);
+                assert!(
+                    dist >= RING_ICON,
+                    "icons {i} and {j} overlap: dist={dist} < {RING_ICON}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn context_menu_spec_reflects_focus_states_and_sanitizes_labels() {
+        assert_eq!(sanitize_remaining_label(Some(" 24:59 ")).as_deref(), Some("24:59"));
+        assert_eq!(sanitize_remaining_label(Some("1:05:00")).as_deref(), Some("1:05:00"));
+        assert_eq!(sanitize_remaining_label(Some("bad\nvalue")), None);
+        assert_eq!(sanitize_remaining_label(Some("1234567890123")), None);
+
+        let idle = build_context_menu_spec(&FocusMenuContext {
+            status: FocusMenuStatus::Idle,
+            remaining_label: None,
+        });
+        assert!(idle.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:focus:start:25", enabled: true, .. }
+        )));
+        assert!(idle.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:tab:tools", enabled: true, .. }
+        )));
+        assert!(idle.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:quit", enabled: true, .. }
+        )));
+
+        let running = build_context_menu_spec(&FocusMenuContext {
+            status: FocusMenuStatus::Running,
+            remaining_label: Some("18:42".to_string()),
+        });
+        assert!(running.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:focus:status", label, enabled: false } if label == "专注中 · 18:42"
+        )));
+        assert!(running.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:focus:toggle", label, enabled: true } if label == "暂停专注"
+        )));
+
+        let paused = build_context_menu_spec(&FocusMenuContext {
+            status: FocusMenuStatus::Paused,
+            remaining_label: Some("bad!".to_string()),
+        });
+        assert!(paused.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:focus:status", label, enabled: false } if label == "专注已暂停"
+        )));
+        assert!(paused.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:focus:toggle", label, enabled: true } if label == "继续专注"
+        )));
+
+        let completed = build_context_menu_spec(&FocusMenuContext {
+            status: FocusMenuStatus::Completed,
+            remaining_label: None,
+        });
+        assert!(completed.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:focus:ack", enabled: true, .. }
+        )));
+    }
+
+    #[test]
+    fn dock_panel_class_and_style_mask_toggle_nonactivating_panel() {
+        assert_eq!(DockPanel::class().superclass(), Some(NSPanel::class()));
+
+        let overlay_mask = panel_style_mask(NSWindowStyleMask::Borderless, true);
+        assert!(overlay_mask.contains(NSWindowStyleMask::NonactivatingPanel));
+
+        let normal_mask = panel_style_mask(
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            false,
+        );
+        assert!(!normal_mask.contains(NSWindowStyleMask::NonactivatingPanel));
     }
 }

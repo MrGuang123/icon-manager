@@ -6,10 +6,10 @@ import {
   applyManagedIcon,
   catalogError,
   describeManagedApp,
+  iconNameFromFile,
   managedAppSystemIcon,
   managedIconPreview,
-  pickManagedPng,
-  pngNameFromFile,
+  pickManagedIcon,
   restoreManagedIcon,
   selectManagedIcon,
   type AppMetadata,
@@ -72,7 +72,11 @@ export function AppListPage({
   const [iconRevision, setIconRevision] = useState(0);
 
   const controlsBusy = busyAppId !== null || batching;
-  const expandedApp = apps.find((app) => app.id === expandedId) ?? null;
+  const orderedApps = [
+    ...apps.filter((app) => app.isSelf),
+    ...apps.filter((app) => !app.isSelf),
+  ];
+  const expandedApp = orderedApps.find((app) => app.id === expandedId) ?? null;
 
   const { dragging, kinds } = useFileDrop(
     (paths) => void handleDrop(paths),
@@ -168,7 +172,7 @@ export function AppListPage({
     setBusyAction("add");
     setFeedback(null);
     try {
-      const selected = await pickManagedPng();
+      const selected = await pickManagedIcon();
       if (!selected) {
         return;
       }
@@ -191,7 +195,7 @@ export function AppListPage({
     const failures: string[] = [];
     try {
       for (const path of paths) {
-        const name = pngNameFromFile(fileNameFromPath(path));
+        const name = iconNameFromFile(fileNameFromPath(path));
         try {
           await addManagedIcon(app.id, path, name);
           added += 1;
@@ -386,8 +390,9 @@ export function AppListPage({
             </div>
           ) : (
             <div className="space-y-3">
-              {apps.map((app) => {
+              {orderedApps.map((app) => {
                 const expanded = expandedId === app.id;
+                const devSelfMode = app.isSelf && !app.appPath;
                 return (
                   <article
                     key={app.id}
@@ -409,15 +414,20 @@ export function AppListPage({
                       >
                         <RowIcon app={app} revision={iconRevision} />
                         <span className="min-w-0 flex-1 text-left">
-                          <span className="app-name">{app.name}</span>
+                          <span className="app-name-row">
+                            <span className="app-name">{app.name}</span>
+                            {app.isSelf ? <span className="self-badge">本应用</span> : null}
+                          </span>
                           <span className="app-subline">
                             <AppStatus app={app} />
                             <span className="app-state-text">
-                              {app.lastAppliedIconId
-                                ? "不代表系统当前一定仍在使用该图标"
-                                : app.selectedIconId
-                                  ? "已选中，尚未应用到系统"
-                                  : "尚未选择图标"}
+                              {devSelfMode
+                                ? "开发模式：打包后将自动指向 Icon Manager.app"
+                                : app.lastAppliedIconId
+                                  ? "不代表系统当前一定仍在使用该图标"
+                                  : app.selectedIconId
+                                    ? "已选中，尚未应用到系统"
+                                    : "尚未选择图标"}
                             </span>
                           </span>
                         </span>
@@ -521,22 +531,28 @@ export function AppListPage({
                               编辑
                             </Button>
                             <span className="flex-1" />
-                            <Button
-                              size="sm"
-                              variant="danger"
-                              disabled={controlsBusy}
-                              onClick={() => onDelete(app)}
-                              title="删除这条管理记录及其保存的图标素材"
-                            >
-                              <TrashIcon width={14} height={14} />
-                              删除记录
-                            </Button>
+                            {!app.isSelf ? (
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                disabled={controlsBusy}
+                                onClick={() => onDelete(app)}
+                                title="删除这条管理记录及其保存的图标素材"
+                              >
+                                <TrashIcon width={14} height={14} />
+                                删除记录
+                              </Button>
+                            ) : null}
                           </div>
 
                           <p className="accordion-note">
-                            {app.lastAppliedIconId
-                              ? "行首图标来自上次成功记录；它不代表系统中当前正在显示的图标。"
-                              : "行首图标由系统读取；选中的图标仅在点击应用后设置。"}
+                            {app.isSelf
+                              ? devSelfMode
+                                ? "开发模式下可先增删、选中并保存本应用图标；打包后的 .app 才支持实际替换与恢复。悬浮球阴阳球外观保持不变。"
+                                : "对本应用点击「应用」将替换当前 .app 图标并同步更新系统程序坞图标，不影响悬浮球阴阳球。"
+                              : app.lastAppliedIconId
+                                ? "行首图标来自上次成功记录；它不代表系统中当前正在显示的图标。"
+                                : "行首图标由系统读取；选中的图标仅在点击应用后设置。"}
                           </p>
                         </div>
                       </div>

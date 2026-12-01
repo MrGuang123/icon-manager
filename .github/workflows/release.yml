@@ -1,0 +1,175 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "立即公开发布（勾选为正式 Release；不勾选则生成 Draft 草稿供检查）"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Frontend & Rust
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck & build
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm build
+
+      - name: Run frontend unit tests
+        run: |
+          node --experimental-strip-types src/dock-layout.test.ts
+          node --experimental-strip-types src/utils/focusTimer.test.ts
+          node --experimental-strip-types src/utils/devTools.test.ts
+          node --experimental-strip-types src/utils/updaterState.test.ts
+
+      - name: Run Rust unit tests & clippy
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+          cargo clippy --manifest-path src-tauri/Cargo.toml --lib
+
+  publish:
+    name: Build & Publish (${{ matrix.target }})
+    needs: verify
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+          # 如需同时支持 Intel Mac，可取消下方任一行注释（universal-apple-darwin 需安装双架构 target）：
+          # - target: x86_64-apple-darwin
+          # - target: universal-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add Rust macOS target
+        run: |
+          if [[ "${{ matrix.target }}" == "universal-apple-darwin" ]]; then
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          else
+            rustup target add "${{ matrix.target }}"
+          fi
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve signing & updater build options
+        id: release_opts
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          node <<'EOF'
+          const fs = require("node:fs");
+          const out = process.env.GITHUB_OUTPUT;
+          const target = process.env.TARGET_TRIPLE;
+          const hasUpdaterKey = Boolean((process.env.TAURI_SIGNING_PRIVATE_KEY || "").trim());
+          const signingIdentity = (process.env.APPLE_SIGNING_IDENTITY || "").trim() || "-";
+          const tauriConfig = JSON.stringify({
+            bundle: {
+              createUpdaterArtifacts: hasUpdaterKey,
+              macOS: { signingIdentity },
+            },
+          });
+          const args = `--target ${target} --bundles dmg --config '${tauriConfig}'`;
+          fs.appendFileSync(out, `args=${args}\n`);
+          fs.appendFileSync(out, `upload_updater=${hasUpdaterKey}\n`);
+          EOF
+
+      - name: Build Tauri bundles & create GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # 未来接入付费 Apple Developer ID 证书与公证时，可配置以下仓库 Secrets 并取消注释：
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Icon Manager v__VERSION__"
+          releaseBody: |
+            ## Icon Manager v__VERSION__ (macOS)
+
+            ### 安装与首次打开指引
+            1. 下载下方 `.dmg` 安装镜像（Apple Silicon M 系列芯片请下载 `aarch64.dmg`）。
+            2. 双击打开后，将 `Icon Manager.app` 拖入「应用程序」文件夹。
+            3. 本免费版使用本地 ad-hoc 签名（无付费 Apple 公证）。若首次双击遇到“无法验证开发者”或“已损坏”提示，请在「终端」运行一次以下命令即可永久正常打开：
+               ```bash
+               xattr -cr "/Applications/Icon Manager.app"
+               ```
+
+            ### 升级与数据保留
+            - 您的配置、已保存图标与片段均保存在 `~/Library/Application Support/com.iconmanager.desktop/`，无论通过应用内「通用设置 → 版本与更新」升级，还是下载新 `.dmg` 覆盖「应用程序」，均无需卸载、数据完整保留。
+            - 免费版因每次重新打包签名哈希变化，升级重启后首次修改应用图标时，macOS 可能会再次弹窗请您允许一次「App 管理」权限。
+          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_release }}
+          prerelease: false
+          uploadUpdaterJson: ${{ steps.release_opts.outputs.upload_updater }}
+          args: ${{ steps.release_opts.outputs.args }}

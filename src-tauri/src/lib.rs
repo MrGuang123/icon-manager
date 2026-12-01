@@ -2,13 +2,16 @@ mod builtin;
 mod catalog;
 mod dock_apps;
 mod dock_window;
+mod error;
 mod icon;
-#[allow(dead_code)]
 mod model;
 #[cfg(test)]
 mod security;
 mod selection;
+mod snippets;
 mod storage;
+mod thumbnail;
+mod updater;
 
 use catalog::{
     add_managed_icon, apply_all_managed_icons, apply_managed_icon, create_managed_app,
@@ -24,10 +27,24 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
         .manage(dock_window::DockWindowState::default())
+        .on_menu_event(|app, event| {
+            dock_window::handle_context_menu_event(app, event.id().as_ref());
+        })
         .setup(|app| {
+            #[cfg(desktop)]
+            app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            catalog::initialize_on_startup(app.handle());
+            let fullscreen_overlay = dock_window::initial_fullscreen_overlay(app.handle());
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(if fullscreen_overlay {
+                tauri::ActivationPolicy::Accessory
+            } else {
+                tauri::ActivationPolicy::Regular
+            });
             if let Some(window) = app.get_webview_window(dock_window::DOCK_LABEL) {
-                dock_window::setup(app.handle(), &window)
+                dock_window::setup(app.handle(), &window, fullscreen_overlay)
                     .map_err(|error| std::io::Error::other(error.message))?;
                 dock_apps::observe_running_apps(app.handle());
             }
@@ -43,12 +60,23 @@ pub fn run() {
             dock_window::fit_dock_window,
             dock_window::get_dock_display_mode,
             dock_window::set_dock_display_mode,
-            dock_window::dock_pointer_inside,
+            dock_window::get_dock_ring_style,
+            dock_window::set_dock_ring_style,
+            dock_window::get_fullscreen_overlay,
+            dock_window::set_fullscreen_overlay,
+            dock_window::show_dock_context_menu,
+            dock_window::quit_app,
+            updater::get_updater_info,
+            updater::open_release_page,
             dock_window::begin_dock_drag,
             dock_window::finish_dock_drag,
             dock_apps::dock_running_apps,
             dock_apps::launch_dock_app,
             dock_apps::quit_dock_app,
+            snippets::list_snippets,
+            snippets::create_snippet,
+            snippets::update_snippet,
+            snippets::delete_snippet,
             describe_managed_app,
             create_managed_app,
             update_managed_app,

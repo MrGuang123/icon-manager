@@ -4,62 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::error::{AppError, ErrorCode};
+
 const MAX_PNG_BYTES: u64 = 8 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SelectionCode {
-    InvalidApp,
-    InvalidImage,
-    TargetNotFound,
-    PermissionDenied,
-    NativeApiFailed,
-    Unknown,
-}
-
-impl SelectionCode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidApp => "INVALID_APP",
-            Self::InvalidImage => "INVALID_IMAGE",
-            Self::TargetNotFound => "TARGET_NOT_FOUND",
-            Self::PermissionDenied => "PERMISSION_DENIED",
-            Self::NativeApiFailed => "NATIVE_API_FAILED",
-            Self::Unknown => "UNKNOWN_ERROR",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct SelectionFailure {
-    pub(crate) code: SelectionCode,
-    pub(crate) message: String,
-}
-
-impl SelectionFailure {
-    pub(crate) fn new(code: SelectionCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommandError {
-    pub code: String,
-    pub message: String,
-}
-
-impl From<SelectionFailure> for CommandError {
-    fn from(failure: SelectionFailure) -> Self {
-        Self {
-            code: failure.code.as_str().to_string(),
-            message: failure.message,
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,41 +28,49 @@ pub struct PngSelection {
 }
 
 #[tauri::command]
-pub fn inspect_app(path: String) -> Result<AppSelection, CommandError> {
-    inspect_app_path(Path::new(&path)).map_err(CommandError::from)
+pub fn inspect_app(path: String) -> Result<AppSelection, AppError> {
+    inspect_app_path(Path::new(&path))
 }
 
 #[tauri::command]
-pub fn inspect_png(path: String) -> Result<PngSelection, CommandError> {
-    inspect_png_path(Path::new(&path)).map_err(CommandError::from)
+pub fn inspect_png(path: String) -> Result<PngSelection, AppError> {
+    inspect_png_path(Path::new(&path))
 }
 
-pub(crate) fn inspect_app_path(path: &Path) -> Result<AppSelection, SelectionFailure> {
+pub(crate) fn inspect_app_path(path: &Path) -> Result<AppSelection, AppError> {
+    inspect_app_path_inner(path, false)
+}
+
+pub(crate) fn inspect_self_app_path(path: &Path) -> Result<AppSelection, AppError> {
+    inspect_app_path_inner(path, true)
+}
+
+fn inspect_app_path_inner(path: &Path, allow_self: bool) -> Result<AppSelection, AppError> {
     if !path.is_absolute() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidApp,
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
             "请通过文件选择器选择应用程序。",
         ));
     }
     if !has_extension(path, "app") {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidApp,
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
             "请选择以 .app 结尾的应用程序包。",
         ));
     }
 
     let canonical = canonicalize_existing(path, "找不到该应用程序。")?;
     if !has_extension(&canonical, "app") || !canonical.is_dir() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidApp,
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
             "请选择一个应用程序包，而不是普通文件或目录。",
         ));
     }
 
-    if is_current_app_bundle(&canonical) {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidApp,
-            "不能选择 Icon Manager 自身。",
+    if !allow_self && is_current_app_bundle(&canonical) {
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
+            "不能选择 Icon Manager 自身，请直接在列表第一位管理其图标。",
         ));
     }
 
@@ -122,14 +78,14 @@ pub(crate) fn inspect_app_path(path: &Path) -> Result<AppSelection, SelectionFai
     match fs::metadata(&info_plist) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
-            return Err(SelectionFailure::new(
-                SelectionCode::InvalidApp,
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
                 "这个路径不是有效的应用程序包。",
             ));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Err(SelectionFailure::new(
-                SelectionCode::InvalidApp,
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
                 "这个路径不是有效的应用程序包，缺少 Contents/Info.plist。",
             ));
         }
@@ -139,8 +95,8 @@ pub(crate) fn inspect_app_path(path: &Path) -> Result<AppSelection, SelectionFai
     let file_name = file_name_string(&canonical)?;
     let name = strip_ascii_suffix_ignore_case(&file_name, ".app");
     if name.is_empty() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidApp,
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
             "无法读取应用程序名称。",
         ));
     }
@@ -151,16 +107,16 @@ pub(crate) fn inspect_app_path(path: &Path) -> Result<AppSelection, SelectionFai
     })
 }
 
-pub(crate) fn inspect_png_path(path: &Path) -> Result<PngSelection, SelectionFailure> {
+pub(crate) fn inspect_png_path(path: &Path) -> Result<PngSelection, AppError> {
     if !path.is_absolute() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "请通过文件选择器选择 PNG 图片。",
         ));
     }
     if !has_extension(path, "png") {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "请选择 PNG 图片。",
         ));
     }
@@ -169,20 +125,20 @@ pub(crate) fn inspect_png_path(path: &Path) -> Result<PngSelection, SelectionFai
     let metadata =
         fs::metadata(&canonical).map_err(|error| map_io_error(error, "找不到该 PNG 图片。"))?;
     if !metadata.is_file() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "请选择一个 PNG 文件。",
         ));
     }
     if metadata.len() == 0 {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "PNG 文件是空的。",
         ));
     }
     if metadata.len() > MAX_PNG_BYTES {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "PNG 文件超过 8 MB。",
         ));
     }
@@ -207,16 +163,16 @@ pub(crate) struct IconFile {
     pub format: &'static str,
 }
 
-pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, SelectionFailure> {
+pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, AppError> {
     if !path.is_absolute() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "请通过文件选择器选择 PNG 或 ICNS 图标。",
         ));
     }
     let Some(format) = icon_format(path) else {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "请选择 PNG 或 ICNS 图标。",
         ));
     };
@@ -224,20 +180,20 @@ pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, SelectionFailur
     let metadata =
         fs::metadata(&canonical).map_err(|error| map_io_error(error, "找不到该图标文件。"))?;
     if !metadata.is_file() {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "请选择一个图标文件。",
         ));
     }
     if metadata.len() == 0 {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "图标文件是空的。",
         ));
     }
     if metadata.len() > MAX_PNG_BYTES {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "图标文件超过 8 MB。",
         ));
     }
@@ -245,8 +201,8 @@ pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, SelectionFailur
     if format == "png" {
         png_dimensions(&bytes)?;
     } else if bytes.len() < 8 || &bytes[..4] != b"icns" {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "这个文件不是有效的 ICNS 图标。",
         ));
     }
@@ -269,21 +225,21 @@ fn icon_format(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn canonicalize_existing(path: &Path, missing_message: &str) -> Result<PathBuf, SelectionFailure> {
+fn canonicalize_existing(path: &Path, missing_message: &str) -> Result<PathBuf, AppError> {
     path.canonicalize()
         .map_err(|error| map_io_error(error, missing_message))
 }
 
-pub(crate) fn map_io_error(error: std::io::Error, missing_message: &str) -> SelectionFailure {
+pub(crate) fn map_io_error(error: std::io::Error, missing_message: &str) -> AppError {
     match error.kind() {
         ErrorKind::NotFound => {
-            SelectionFailure::new(SelectionCode::TargetNotFound, missing_message)
+            AppError::new(ErrorCode::TargetNotFound, missing_message)
         }
-        ErrorKind::PermissionDenied => SelectionFailure::new(
-            SelectionCode::PermissionDenied,
+        ErrorKind::PermissionDenied => AppError::new(
+            ErrorCode::PermissionDenied,
             "无法读取该文件，请检查文件权限。",
         ),
-        _ => SelectionFailure::new(SelectionCode::Unknown, format!("无法读取该文件：{error}")),
+        _ => AppError::new(ErrorCode::UnknownError, format!("无法读取该文件：{error}")),
     }
 }
 
@@ -293,17 +249,17 @@ fn has_extension(path: &Path, expected: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(expected))
 }
 
-fn file_name_string(path: &Path) -> Result<String, SelectionFailure> {
+fn file_name_string(path: &Path) -> Result<String, AppError> {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| SelectionFailure::new(SelectionCode::Unknown, "路径包含无法显示的字符。"))
+        .ok_or_else(|| AppError::new(ErrorCode::UnknownError, "路径包含无法显示的字符。"))
 }
 
-fn path_to_string(path: &Path) -> Result<String, SelectionFailure> {
+fn path_to_string(path: &Path) -> Result<String, AppError> {
     path.to_str()
         .map(ToOwned::to_owned)
-        .ok_or_else(|| SelectionFailure::new(SelectionCode::Unknown, "路径包含无法显示的字符。"))
+        .ok_or_else(|| AppError::new(ErrorCode::UnknownError, "路径包含无法显示的字符。"))
 }
 
 fn strip_ascii_suffix_ignore_case(value: &str, suffix: &str) -> String {
@@ -316,14 +272,31 @@ fn strip_ascii_suffix_ignore_case(value: &str, suffix: &str) -> String {
     }
 }
 
+pub(crate) fn current_app_bundle_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    current_app_bundle_from_exe(&exe)
+}
+
+pub(crate) fn current_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let canonical_exe = exe.canonicalize().ok()?;
+    let bundle = app_bundle_ancestor(&canonical_exe)?;
+    let canonical_bundle = bundle.canonicalize().ok()?;
+    let relative = canonical_exe.strip_prefix(&canonical_bundle).ok()?;
+    if !relative.starts_with("Contents")
+        || !has_extension(&canonical_bundle, "app")
+        || !canonical_bundle.is_dir()
+    {
+        return None;
+    }
+    let info_plist = canonical_bundle.join("Contents").join("Info.plist");
+    if !fs::metadata(&info_plist).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+    Some(canonical_bundle)
+}
+
 fn is_current_app_bundle(candidate: &Path) -> bool {
-    let Ok(current_exe) = std::env::current_exe() else {
-        return false;
-    };
-    let Some(own_bundle) = app_bundle_ancestor(&current_exe) else {
-        return false;
-    };
-    own_bundle == candidate
+    current_app_bundle_path().is_some_and(|own_bundle| own_bundle == candidate)
 }
 
 fn app_bundle_ancestor(path: &Path) -> Option<PathBuf> {
@@ -336,17 +309,17 @@ fn app_bundle_ancestor(path: &Path) -> Option<PathBuf> {
     })
 }
 
-fn read_png_u32(bytes: &[u8]) -> Result<u32, SelectionFailure> {
+fn read_png_u32(bytes: &[u8]) -> Result<u32, AppError> {
     let raw: [u8; 4] = bytes
         .try_into()
-        .map_err(|_| SelectionFailure::new(SelectionCode::InvalidImage, "文件不是有效的 PNG。"))?;
+        .map_err(|_| AppError::new(ErrorCode::InvalidImage, "文件不是有效的 PNG。"))?;
     Ok(u32::from_be_bytes(raw))
 }
 
-fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), SelectionFailure> {
+fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), AppError> {
     if bytes.len() < 24 || bytes[..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "文件不是有效的 PNG。",
         ));
     }
@@ -354,8 +327,8 @@ fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), SelectionFailure> {
     let width = read_png_u32(&bytes[16..20])?;
     let height = read_png_u32(&bytes[20..24])?;
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
             "PNG 尺寸无效。",
         ));
     }
@@ -502,31 +475,31 @@ mod tests {
 
         assert_eq!(
             inspect_app_path(&missing).unwrap_err().code,
-            SelectionCode::TargetNotFound
+            ErrorCode::TargetNotFound
         );
         assert_eq!(
             inspect_app_path(Path::new("Relative.app"))
                 .unwrap_err()
                 .code,
-            SelectionCode::InvalidApp
+            ErrorCode::InvalidApp
         );
         assert_eq!(
             inspect_app_path(&file_app).unwrap_err().code,
-            SelectionCode::InvalidApp
+            ErrorCode::InvalidApp
         );
         assert_eq!(
             inspect_app_path(&plain_dir).unwrap_err().code,
-            SelectionCode::InvalidApp
+            ErrorCode::InvalidApp
         );
         assert_eq!(
             inspect_app_path(&nested).unwrap_err().code,
-            SelectionCode::InvalidApp
+            ErrorCode::InvalidApp
         );
         assert_eq!(
             inspect_app_path(Path::new("/usr/bin/true"))
                 .unwrap_err()
                 .code,
-            SelectionCode::InvalidApp
+            ErrorCode::InvalidApp
         );
     }
 
@@ -564,32 +537,32 @@ mod tests {
         fs::create_dir(&directory).unwrap();
 
         let text_error = inspect_png_path(&text).unwrap_err();
-        assert_eq!(text_error.code, SelectionCode::InvalidImage);
+        assert_eq!(text_error.code, ErrorCode::InvalidImage);
         assert!(!text_error.message.contains("hello"));
 
         assert_eq!(
             inspect_png_path(&empty).unwrap_err().code,
-            SelectionCode::InvalidImage
+            ErrorCode::InvalidImage
         );
         assert_eq!(
             inspect_png_path(&directory).unwrap_err().code,
-            SelectionCode::InvalidImage
+            ErrorCode::InvalidImage
         );
         assert_eq!(
             inspect_png_path(&temp.path().join("missing.png"))
                 .unwrap_err()
                 .code,
-            SelectionCode::TargetNotFound
+            ErrorCode::TargetNotFound
         );
         assert_eq!(
             inspect_png_path(Path::new("relative.png"))
                 .unwrap_err()
                 .code,
-            SelectionCode::InvalidImage
+            ErrorCode::InvalidImage
         );
         assert_eq!(
             inspect_png_path(Path::new("/etc/passwd")).unwrap_err().code,
-            SelectionCode::InvalidImage
+            ErrorCode::InvalidImage
         );
     }
 
@@ -606,7 +579,38 @@ mod tests {
         let result = inspect_png_path(&png);
         fs::set_permissions(&png, fs::Permissions::from_mode(0o644)).unwrap();
 
-        assert_eq!(result.unwrap_err().code, SelectionCode::PermissionDenied);
+        assert_eq!(result.unwrap_err().code, ErrorCode::PermissionDenied);
+    }
+
+    #[test]
+    fn resolves_current_app_bundle_only_for_valid_packaged_executable() {
+        let temp = TempDir::new();
+        let app = write_app(temp.path(), "Icon Manager.app");
+        let macos = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("icon-manager");
+        fs::write(&exe, b"bin").unwrap();
+
+        let resolved = current_app_bundle_from_exe(&exe).expect("packaged exe should resolve .app");
+        assert_eq!(resolved, app.canonicalize().unwrap());
+
+        let dev_bin = temp.path().join("target/debug/icon-manager");
+        fs::create_dir_all(dev_bin.parent().unwrap()).unwrap();
+        fs::write(&dev_bin, b"bin").unwrap();
+        assert!(current_app_bundle_from_exe(&dev_bin).is_none());
+
+        let no_plist_app = temp.path().join("Broken.app");
+        let broken_macos = no_plist_app.join("Contents").join("MacOS");
+        fs::create_dir_all(&broken_macos).unwrap();
+        let broken_exe = broken_macos.join("icon-manager");
+        fs::write(&broken_exe, b"bin").unwrap();
+        assert!(current_app_bundle_from_exe(&broken_exe).is_none());
+
+        let outside_contents = app.join("Resources");
+        fs::create_dir_all(&outside_contents).unwrap();
+        let helper = outside_contents.join("helper");
+        fs::write(&helper, b"bin").unwrap();
+        assert!(current_app_bundle_from_exe(&helper).is_none());
     }
 
     #[test]

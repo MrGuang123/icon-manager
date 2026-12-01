@@ -4,17 +4,20 @@ use std::sync::Mutex;
 
 #[cfg(not(test))]
 use dispatch2::run_on_main;
+#[cfg(not(test))]
+use objc2::MainThreadMarker;
 use objc2::AnyThread;
-use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWorkspace, NSWorkspaceIconCreationOptions,
-};
-use objc2_foundation::{NSData, NSDictionary, NSString};
+#[cfg(not(test))]
+use objc2_app_kit::NSApplication;
+use objc2_app_kit::{NSImage, NSWorkspace, NSWorkspaceIconCreationOptions};
+use objc2_foundation::{NSData, NSString};
 use serde::Serialize;
 
+use crate::error::{AppError, ErrorCode};
 use crate::selection::{
-    CommandError, SelectionCode, SelectionFailure, base64_encode, inspect_app_path,
-    inspect_icon_path,
+    base64_encode, inspect_app_path, inspect_icon_path, inspect_self_app_path,
 };
+use crate::thumbnail::{thumbnail_png_from_bytes, thumbnail_png_from_nsimage};
 
 static ICON_APPLY_LOCK: Mutex<()> = Mutex::new(());
 
@@ -40,12 +43,10 @@ pub struct IconFilePreview {
 }
 
 #[tauri::command]
-pub fn inspect_icon(path: String) -> Result<IconFilePreview, CommandError> {
+pub fn inspect_icon(path: String) -> Result<IconFilePreview, AppError> {
     let inspected = inspect_icon_path(Path::new(&path))?;
-    let bytes = fs::read(&inspected.path).map_err(|error| CommandError {
-        code: SelectionCode::Unknown.as_str().to_string(),
-        message: format!("无法读取该图标文件：{error}"),
-    })?;
+    let bytes = fs::read(&inspected.path)
+        .map_err(|error| AppError::new(ErrorCode::UnknownError, format!("无法读取该图标文件：{error}")))?;
     if bytes.len() as u64 != inspected.size_bytes {
         return Err(invalid_image("图标文件在读取时发生了变化，请重新选择。"));
     }
@@ -59,11 +60,11 @@ pub fn inspect_icon(path: String) -> Result<IconFilePreview, CommandError> {
 pub(crate) fn apply_validated_icon(
     app_path: &str,
     png_bytes: Vec<u8>,
-) -> Result<IconApplyResult, CommandError> {
+) -> Result<IconApplyResult, AppError> {
     let _guard = ICON_APPLY_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let app = inspect_app_path(Path::new(app_path)).map_err(CommandError::from)?;
+    let app = inspect_app_path(Path::new(app_path))?;
     if let Err(error) = decode_icon_bytes(&png_bytes) {
         return Err(invalid_image(&error.message));
     }
@@ -84,11 +85,11 @@ pub(crate) fn apply_validated_icon(
     }
 }
 
-pub(crate) fn clear_custom_icon(app_path: &str) -> Result<IconApplyResult, CommandError> {
+pub(crate) fn clear_custom_icon(app_path: &str) -> Result<IconApplyResult, AppError> {
     let _guard = ICON_APPLY_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let app = inspect_app_path(Path::new(app_path)).map_err(CommandError::from)?;
+    let app = inspect_app_path(Path::new(app_path))?;
     #[cfg(test)]
     {
         clear_icon_on_main(app.path, app.name)
@@ -101,8 +102,8 @@ pub(crate) fn clear_custom_icon(app_path: &str) -> Result<IconApplyResult, Comma
     }
 }
 
-pub(crate) fn system_icon_png(app_path: &str) -> Result<Vec<u8>, CommandError> {
-    let app = inspect_app_path(Path::new(app_path)).map_err(CommandError::from)?;
+pub(crate) fn system_icon_png(app_path: &str) -> Result<Vec<u8>, AppError> {
+    let app = inspect_app_path(Path::new(app_path))?;
     #[cfg(test)]
     {
         system_icon_png_on_main(app.path)
@@ -113,24 +114,83 @@ pub(crate) fn system_icon_png(app_path: &str) -> Result<Vec<u8>, CommandError> {
     }
 }
 
-fn system_icon_png_on_main(app_path: String) -> Result<Vec<u8>, CommandError> {
-    let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&app_path));
-    let error = || CommandError {
-        code: SelectionCode::NativeApiFailed.as_str().to_string(),
-        message: "无法读取应用的系统图标。".to_string(),
-    };
-    let tiff = image.TIFFRepresentation().ok_or_else(error)?;
-    let bitmap =
-        NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff).ok_or_else(error)?;
-    // An empty properties dictionary needs no typed values.
-    let png = unsafe {
-        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+pub(crate) fn apply_self_icon(
+    self_app_path: &Path,
+    icon_bytes: Vec<u8>,
+) -> Result<IconApplyResult, AppError> {
+    let _guard = ICON_APPLY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let app = inspect_self_app_path(self_app_path)?;
+    if let Err(error) = decode_icon_bytes(&icon_bytes) {
+        return Err(invalid_image(&error.message));
     }
-    .ok_or_else(error)?;
-    Ok(png.to_vec())
+    let prepared = PreparedIcon {
+        app_path: app.path,
+        app_name: app.name,
+        bytes: icon_bytes,
+    };
+    #[cfg(test)]
+    {
+        replace_icon_on_main(prepared)
+    }
+    #[cfg(not(test))]
+    {
+        run_on_main(move |mtm| replace_self_icon_on_main(prepared, mtm))
+    }
 }
 
-pub(crate) fn decode_png_bytes(bytes: &[u8]) -> Result<(), SelectionFailure> {
+pub(crate) fn clear_self_icon(self_app_path: &Path) -> Result<IconApplyResult, AppError> {
+    let _guard = ICON_APPLY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let app = inspect_self_app_path(self_app_path)?;
+    #[cfg(test)]
+    {
+        clear_icon_on_main(app.path, app.name)
+    }
+    #[cfg(not(test))]
+    {
+        let path = app.path;
+        let name = app.name;
+        run_on_main(move |mtm| clear_self_icon_on_main(path, name, mtm))
+    }
+}
+
+pub(crate) fn self_system_icon_png(self_app_path: &Path) -> Result<Vec<u8>, AppError> {
+    let app = inspect_self_app_path(self_app_path)?;
+    #[cfg(test)]
+    {
+        system_icon_png_on_main(app.path)
+    }
+    #[cfg(not(test))]
+    {
+        run_on_main(move |_marker| system_icon_png_on_main(app.path))
+    }
+}
+
+pub(crate) fn sync_runtime_app_icon(icon_bytes: &[u8]) -> Result<(), AppError> {
+    if let Err(error) = decode_icon_bytes(icon_bytes) {
+        return Err(invalid_image(&error.message));
+    }
+    #[cfg(test)]
+    {
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let bytes = icon_bytes.to_vec();
+        run_on_main(move |mtm| set_runtime_app_icon_on_main(&bytes, mtm))
+    }
+}
+
+fn system_icon_png_on_main(app_path: String) -> Result<Vec<u8>, AppError> {
+    let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&app_path));
+    thumbnail_png_from_nsimage(&image)
+        .map_err(|_| AppError::new(ErrorCode::NativeApiFailed, "无法读取应用的系统图标。"))
+}
+
+pub(crate) fn decode_png_bytes(bytes: &[u8]) -> Result<(), AppError> {
     decode_image(
         bytes,
         "系统无法解码这张 PNG。",
@@ -138,7 +198,7 @@ pub(crate) fn decode_png_bytes(bytes: &[u8]) -> Result<(), SelectionFailure> {
     )
 }
 
-pub(crate) fn decode_icon_bytes(bytes: &[u8]) -> Result<(), SelectionFailure> {
+pub(crate) fn decode_icon_bytes(bytes: &[u8]) -> Result<(), AppError> {
     if is_png(bytes) {
         return decode_png_bytes(bytes);
     }
@@ -149,63 +209,37 @@ pub(crate) fn decode_icon_bytes(bytes: &[u8]) -> Result<(), SelectionFailure> {
             "系统无法读取这个 ICNS 图标的尺寸。",
         );
     }
-    Err(SelectionFailure::new(
-        SelectionCode::InvalidImage,
+    Err(AppError::new(
+        ErrorCode::InvalidImage,
         "请选择 PNG 或 ICNS 图标。",
     ))
 }
 
-pub(crate) fn preview_png_bytes(bytes: &[u8]) -> Result<Vec<u8>, SelectionFailure> {
-    if is_png(bytes) {
-        decode_png_bytes(bytes)?;
-        return Ok(bytes.to_vec());
-    }
+pub(crate) fn preview_png_bytes(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
     decode_icon_bytes(bytes)?;
-    png_from_image_bytes(bytes)
+    thumbnail_png_from_bytes(bytes)
 }
 
 fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
 }
 
-fn decode_image(bytes: &[u8], invalid: &str, no_size: &str) -> Result<(), SelectionFailure> {
+fn decode_image(bytes: &[u8], invalid: &str, no_size: &str) -> Result<(), AppError> {
     let data = NSData::with_bytes(bytes);
     let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return Err(SelectionFailure::new(SelectionCode::InvalidImage, invalid));
+        return Err(AppError::new(ErrorCode::InvalidImage, invalid));
     };
     if !image.isValid() {
-        return Err(SelectionFailure::new(SelectionCode::InvalidImage, invalid));
+        return Err(AppError::new(ErrorCode::InvalidImage, invalid));
     }
     let size = image.size();
     if size.width <= 0.0 || size.height <= 0.0 {
-        return Err(SelectionFailure::new(SelectionCode::InvalidImage, no_size));
+        return Err(AppError::new(ErrorCode::InvalidImage, no_size));
     }
     Ok(())
 }
 
-fn png_from_image_bytes(bytes: &[u8]) -> Result<Vec<u8>, SelectionFailure> {
-    let data = NSData::with_bytes(bytes);
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return Err(SelectionFailure::new(
-            SelectionCode::InvalidImage,
-            "系统无法解码这个图标。",
-        ));
-    };
-    let tiff = image.TIFFRepresentation().ok_or_else(|| {
-        SelectionFailure::new(SelectionCode::InvalidImage, "系统无法生成图标预览。")
-    })?;
-    let bitmap =
-        NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff).ok_or_else(|| {
-            SelectionFailure::new(SelectionCode::InvalidImage, "系统无法生成图标预览。")
-        })?;
-    let png = unsafe {
-        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
-    }
-    .ok_or_else(|| SelectionFailure::new(SelectionCode::InvalidImage, "系统无法生成图标预览。"))?;
-    Ok(png.to_vec())
-}
-
-fn replace_icon_on_main(prepared: PreparedIcon) -> Result<IconApplyResult, CommandError> {
+fn replace_icon_on_main(prepared: PreparedIcon) -> Result<IconApplyResult, AppError> {
     if let Err(error) = decode_icon_bytes(&prepared.bytes) {
         return Err(invalid_image(&error.message));
     }
@@ -221,10 +255,10 @@ fn replace_icon_on_main(prepared: PreparedIcon) -> Result<IconApplyResult, Comma
     );
 
     if !applied {
-        return Err(CommandError {
-            code: SelectionCode::NativeApiFailed.as_str().to_string(),
-            message: "系统接口返回失败，没有替换图标；接口未提供具体原因。请检查目标应用的写入权限，以及「系统设置 → 隐私与安全性 → App 管理」中是否允许 Icon Manager，然后重试。".to_string(),
-        });
+        return Err(AppError::new(
+            ErrorCode::NativeApiFailed,
+            "系统接口返回失败，没有替换图标；接口未提供具体原因。请检查目标应用的写入权限，以及「系统设置 → 隐私与安全性 → App 管理」中是否允许 Icon Manager，然后重试。",
+        ));
     }
 
     Ok(IconApplyResult {
@@ -237,17 +271,17 @@ fn replace_icon_on_main(prepared: PreparedIcon) -> Result<IconApplyResult, Comma
     })
 }
 
-fn clear_icon_on_main(app_path: String, app_name: String) -> Result<IconApplyResult, CommandError> {
+fn clear_icon_on_main(app_path: String, app_name: String) -> Result<IconApplyResult, AppError> {
     let cleared = NSWorkspace::sharedWorkspace().setIcon_forFile_options(
         None,
         &NSString::from_str(&app_path),
         NSWorkspaceIconCreationOptions::empty(),
     );
     if !cleared {
-        return Err(CommandError {
-            code: SelectionCode::NativeApiFailed.as_str().to_string(),
-            message: "系统接口返回失败，没有恢复默认图标；接口未提供具体原因。请检查目标应用的写入权限，以及「系统设置 → 隐私与安全性 → App 管理」中是否允许 Icon Manager，然后重试。".to_string(),
-        });
+        return Err(AppError::new(
+            ErrorCode::NativeApiFailed,
+            "系统接口返回失败，没有恢复默认图标；接口未提供具体原因。请检查目标应用的写入权限，以及「系统设置 → 隐私与安全性 → App 管理」中是否允许 Icon Manager，然后重试。",
+        ));
     }
     Ok(IconApplyResult {
         success: true,
@@ -258,17 +292,103 @@ fn clear_icon_on_main(app_path: String, app_name: String) -> Result<IconApplyRes
     })
 }
 
-fn invalid_image(message: &str) -> CommandError {
-    CommandError {
-        code: SelectionCode::InvalidImage.as_str().to_string(),
-        message: message.to_string(),
+#[cfg(not(test))]
+fn replace_self_icon_on_main(
+    prepared: PreparedIcon,
+    mtm: MainThreadMarker,
+) -> Result<IconApplyResult, AppError> {
+    if let Err(error) = decode_icon_bytes(&prepared.bytes) {
+        return Err(invalid_image(&error.message));
     }
+    let data = NSData::with_bytes(&prepared.bytes);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return Err(invalid_image("系统无法解码这个图标。"));
+    };
+
+    let applied = NSWorkspace::sharedWorkspace().setIcon_forFile_options(
+        Some(&image),
+        &NSString::from_str(&prepared.app_path),
+        NSWorkspaceIconCreationOptions::empty(),
+    );
+
+    if !applied {
+        return Err(AppError::new(
+            ErrorCode::NativeApiFailed,
+            "系统接口返回失败，没有替换图标；接口未提供具体原因。请检查目标应用的写入权限，以及「系统设置 → 隐私与安全性 → App 管理」中是否允许 Icon Manager，然后重试。",
+        ));
+    }
+
+    // SAFETY: Running on the main thread with a freshly decoded, valid NSImage.
+    unsafe {
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
+    }
+
+    Ok(IconApplyResult {
+        success: true,
+        code: "OK".to_string(),
+        message: format!(
+            "已替换「{}」的图标，并同步更新运行中的程序坞与 Cmd+Tab 图标。",
+            prepared.app_name
+        ),
+    })
+}
+
+#[cfg(not(test))]
+fn clear_self_icon_on_main(
+    app_path: String,
+    app_name: String,
+    mtm: MainThreadMarker,
+) -> Result<IconApplyResult, AppError> {
+    let cleared = NSWorkspace::sharedWorkspace().setIcon_forFile_options(
+        None,
+        &NSString::from_str(&app_path),
+        NSWorkspaceIconCreationOptions::empty(),
+    );
+    if !cleared {
+        return Err(AppError::new(
+            ErrorCode::NativeApiFailed,
+            "系统接口返回失败，没有恢复默认图标；接口未提供具体原因。请检查目标应用的写入权限，以及「系统设置 → 隐私与安全性 → App 管理」中是否允许 Icon Manager，然后重试。",
+        ));
+    }
+
+    // SAFETY: Running on the main thread; passing None restores the bundle's default icon.
+    unsafe {
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(None);
+    }
+
+    Ok(IconApplyResult {
+        success: true,
+        code: "OK".to_string(),
+        message: format!(
+            "已清除「{app_name}」的自定义图标，并恢复默认应用图标。已保存的图标素材仍在。"
+        ),
+    })
+}
+
+#[cfg(not(test))]
+fn set_runtime_app_icon_on_main(bytes: &[u8], mtm: MainThreadMarker) -> Result<(), AppError> {
+    let data = NSData::with_bytes(bytes);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return Err(invalid_image("系统无法解码这个图标。"));
+    };
+    if !image.isValid() {
+        return Err(invalid_image("系统无法解码这个图标。"));
+    }
+    // SAFETY: Running on the main thread with a valid NSImage.
+    unsafe {
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
+    }
+    Ok(())
+}
+
+fn invalid_image(message: &str) -> AppError {
+    AppError::new(ErrorCode::InvalidImage, message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selection::SelectionCode;
+    use crate::error::ErrorCode;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -322,12 +442,12 @@ mod tests {
             TINY_PNG.to_vec(),
         )
         .expect_err("missing app should fail");
-        assert_eq!(missing_app.code, SelectionCode::TargetNotFound.as_str());
+        assert_eq!(missing_app.code, ErrorCode::TargetNotFound);
 
         let app = write_app(&temp.0);
         let bad_png = apply_validated_icon(app.to_str().unwrap(), b"hello".to_vec())
             .expect_err("non-png should fail");
-        assert_eq!(bad_png.code, SelectionCode::InvalidImage.as_str());
+        assert_eq!(bad_png.code, ErrorCode::InvalidImage);
         assert!(!bad_png.message.contains("hello"));
     }
 

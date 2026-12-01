@@ -3,5 +3,11 @@
   "identifier": "dock",
   "description": "Listen to dock events and open file pickers for icon settings",
   "windows": ["dock"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "dialog:allow-open"]
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "dialog:allow-open",
+    "updater:default",
+    "process:allow-restart"
+  ]
 }

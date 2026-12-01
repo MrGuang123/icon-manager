@@ -10,6 +10,7 @@ export type AppEntry = {
   name: string;
   bundleId: string | null;
   appPath: string;
+  isSelf: boolean;
   icons: IconEntry[];
   selectedIconId: string | null;
   lastAppliedIconId: string | null;
@@ -18,17 +19,15 @@ export type AppEntry = {
 
 export type DockDisplayMode = "dock" | "ball";
 
-export type IconConfig = {
-  schemaVersion: 3;
-  apps: AppEntry[];
-  dockPosition: { centerX: number; bottomY: number } | null;
-  dockDisplayMode: DockDisplayMode;
-};
+export type DockRingStyle = "classic" | "starfield" | "astrolabe";
 
 export type EditorMode = "create" | "edit";
 
-export type OperationResult = {
-  success: boolean;
-  code: string;
-  message: string;
+export type SnippetEntry = {
+  id: string;
+  title: string;
+  content: string;
+  tag: string | null;
+  createdAt: string;
+  updatedAt: string;
 };

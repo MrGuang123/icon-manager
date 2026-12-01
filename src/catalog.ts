@@ -1,7 +1,41 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { AppEntry } from "./types/models";
-import { readSelectionError, type SelectionError } from "./selection";
+import type { AppEntry, SnippetEntry } from "./types/models";
+
+export type SelectionError = {
+  code: string;
+  message: string;
+};
+
+export function readSelectionError(error: unknown): SelectionError {
+  if (isSelectionError(error)) {
+    return error;
+  }
+
+  if (typeof error === "string" && error.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(error);
+      if (isSelectionError(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // The backend sometimes returns a plain message instead of JSON.
+    }
+
+    return { code: "UNKNOWN_ERROR", message: error };
+  }
+
+  return { code: "UNKNOWN_ERROR", message: "无法校验所选文件。" };
+}
+
+function isSelectionError(error: unknown): error is SelectionError {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+
+  const value = error as Record<string, unknown>;
+  return typeof value.code === "string" && typeof value.message === "string";
+}
 
 export type AppMetadata = {
   path: string;
@@ -102,7 +136,7 @@ export function listBuiltinIcons(bundleId: string): Promise<BuiltinIconPreview[]
   return invoke<BuiltinIconPreview[]>("list_builtin_icons", { bundleId });
 }
 
-export type ManagedPng = {
+export type ManagedIcon = {
   path: string;
   previewDataUrl: string;
   name: string;
@@ -117,26 +151,26 @@ function trackFileDialog<T>(work: () => Promise<T>): Promise<T> {
 
 export async function pickManagedApp(): Promise<AppMetadata | null> {
   return trackFileDialog(async () => {
-  const selected = await open({
-    title: "选择应用程序",
-    multiple: false,
-    directory: false,
-    canCreateDirectories: false,
-    defaultPath: "/Applications",
-    filters: [{ name: "应用程序", extensions: ["app"] }],
-  });
-  if (typeof selected !== "string") {
-    return null;
-  }
-  return describeManagedApp(selected);
+    const selected = await open({
+      title: "选择应用程序",
+      multiple: false,
+      directory: false,
+      canCreateDirectories: false,
+      defaultPath: "/Applications",
+      filters: [{ name: "应用程序", extensions: ["app"] }],
+    });
+    if (typeof selected !== "string") {
+      return null;
+    }
+    return describeManagedApp(selected);
   });
 }
 
-export function inspectManagedPng(path: string): Promise<ManagedPng> {
-  return inspectPngPath(path);
+export function inspectManagedIcon(path: string): Promise<ManagedIcon> {
+  return inspectIconPath(path);
 }
 
-async function inspectPngPath(path: string): Promise<ManagedPng> {
+async function inspectIconPath(path: string): Promise<ManagedIcon> {
   const inspected = await invoke<{ fileName: string; previewDataUrl: string }>("inspect_icon", {
     path,
   });
@@ -147,45 +181,41 @@ async function inspectPngPath(path: string): Promise<ManagedPng> {
   };
 }
 
-export async function pickManagedPng(): Promise<ManagedPng | null> {
+export async function pickManagedIcon(): Promise<ManagedIcon | null> {
   return trackFileDialog(async () => {
-  const selected = await open({
-    title: "选择图标",
-    multiple: false,
-    directory: false,
-    canCreateDirectories: false,
-    filters: [{ name: "图标", extensions: ["png", "icns"] }],
-  });
-  if (typeof selected !== "string") {
-    return null;
-  }
-  return inspectPngPath(selected);
+    const selected = await open({
+      title: "选择图标",
+      multiple: false,
+      directory: false,
+      canCreateDirectories: false,
+      filters: [{ name: "图标", extensions: ["png", "icns"] }],
+    });
+    if (typeof selected !== "string") {
+      return null;
+    }
+    return inspectIconPath(selected);
   });
 }
 
-export async function pickManagedPngs(): Promise<ManagedPng[]> {
+export async function pickManagedIcons(): Promise<ManagedIcon[]> {
   return trackFileDialog(async () => {
-  const selected = await open({
-    title: "选择图标",
-    multiple: true,
-    directory: false,
-    canCreateDirectories: false,
-    filters: [{ name: "图标", extensions: ["png", "icns"] }],
+    const selected = await open({
+      title: "选择图标",
+      multiple: true,
+      directory: false,
+      canCreateDirectories: false,
+      filters: [{ name: "图标", extensions: ["png", "icns"] }],
+    });
+    if (selected === null) {
+      return [];
+    }
+    const paths = Array.isArray(selected) ? selected : [selected];
+    const inspected: ManagedIcon[] = [];
+    for (const path of paths) {
+      inspected.push(await inspectIconPath(path));
+    }
+    return inspected;
   });
-  if (selected === null) {
-    return [];
-  }
-  const paths = Array.isArray(selected) ? selected : [selected];
-  const inspected: ManagedPng[] = [];
-  for (const path of paths) {
-    inspected.push(await inspectPngPath(path));
-  }
-  return inspected;
-  });
-}
-
-export function pngNameFromFile(fileName: string): string {
-  return iconNameFromFile(fileName);
 }
 
 export function iconNameFromFile(fileName: string): string {
@@ -195,4 +225,25 @@ export function iconNameFromFile(fileName: string): string {
 
 export function catalogError(error: unknown): SelectionError {
   return readSelectionError(error);
+}
+
+export function listSnippets(): Promise<SnippetEntry[]> {
+  return invoke<SnippetEntry[]>("list_snippets");
+}
+
+export function createSnippet(title: string, content: string, tag: string | null): Promise<SnippetEntry> {
+  return invoke<SnippetEntry>("create_snippet", { title, content, tag });
+}
+
+export function updateSnippet(
+  id: string,
+  title: string,
+  content: string,
+  tag: string | null,
+): Promise<SnippetEntry> {
+  return invoke<SnippetEntry>("update_snippet", { id, title, content, tag });
+}
+
+export function deleteSnippet(id: string): Promise<void> {
+  return invoke<void>("delete_snippet", { id });
 }

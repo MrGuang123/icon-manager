@@ -1,28 +1,32 @@
 # 第三阶段任务：自有程序坞
 
-> 状态：第 6 轮测试包已生成，待按修订后的第 9 节人工验收  
-> 需求：`docs/PRD-PHASE3.md` v1.2  
+> 状态：第三阶段 v1.4（第 1～10 轮）已全部实现，2026-11-27 经用户确认通过 `P3-23` 实机整体验收  
+> 需求：`docs/PRD-PHASE3.md` v1.4  
 > 规则：沿用 `AGENTS.md` 与 `docs/TASKS.md` 的单任务、验证和安全约束
 
 用户明确要求启动第三阶段后，按下列轮次推进。每次开发只执行一轮，完成该轮的实现和适用检查后停止。原有任务编号用于记录范围、依赖和验收。
 
 | 轮次 | 任务 | 交付 | 状态 |
 | --- | --- | --- | --- |
-| 第 1 轮 | P3-01～P3-06 | 程序坞主体，含窗口、图标、应用启动与运行状态、悬停和排序 | 实现完成，待修订后一并验收 |
-| 第 2 轮 | P3-07～P3-09 | 设置面板、迁入图标管理和悬浮球 | 实现完成；悬浮球悬停展开已被 v1.1 取代 |
+| 第 1 轮 | P3-01～P3-06 | 程序坞主体，含窗口、图标、应用启动与运行状态、悬停和排序 | 已随 `P3-23` 验收通过 |
+| 第 2 轮 | P3-07～P3-09 | 设置面板、迁入图标管理和悬浮球 | 实现完成；悬浮球悬停展开已被 v1.1 取代，其余已随 `P3-23` 验收通过 |
 | 第 3 轮 | P3-10 | 按 v1.0 打包 | 测试包已生成，不再作为最终验收包 |
-| 第 4 轮 | P3-11～P3-15 | 对照系统程序坞实现放大、单击、拖拽、退出、打开反馈和空间可见性 | 实现完成，待人工验收 |
-| 第 5 轮 | P3-16 | 悬浮球任意拖拽，点击后在屏幕中央圆环展开 | 实现完成，待人工验收 |
-| 第 6 轮 | P3-17 | 按 v1.2 重新打包和完整 macOS 人工验收 | 测试包已生成，待人工验收 |
+| 第 4 轮 | P3-11～P3-15 | 对照系统程序坞实现放大、单击、拖拽、退出、打开反馈和空间可见性 | 已随 `P3-23` 验收通过 |
+| 第 5 轮 | P3-16 | 悬浮球任意拖拽，点击后在屏幕中央圆环展开 | 已随 `P3-23` 验收通过 |
+| 第 6 轮 | P3-17 | 按 v1.2/v1.3 重新打包和完整 macOS 人工验收 | 测试包已生成，v1.4 完成后合并至 `P3-23` 验收通过 |
+| 第 7 轮 | P3-18 | Icon Manager 自身图标套系（11 张「方标核心 + 双向星轨环」PNG）与默认应用图标替换 | 已完成（11 张素材、默认包图标替换、`builtin.rs` 注册与单元测试通过） |
+| 第 8 轮 | P3-19～P3-20 | Icon Manager 自身图标管理（v4 数据模型、置顶不可删、运行期与 `.app` 同步） | 已随 `P3-23` 验收通过 |
+| 第 9 轮 | P3-21～P3-22 | 悬浮球圆环星空/星系风格（经典墨盘 / 深空星海 / 浑天星盘）与通用设置 | 已随 `P3-23` 验收通过 |
+| 第 10 轮 | P3-23 | 按 v1.4 重新打包与完整 macOS 人工验收 | 已完成（2026-11-27 用户确认实机整体验收通过） |
 
 同一轮内按任务编号顺序执行。上一轮实现和适用自动检查完成后，可以开始下一轮。窗口和系统交互未由用户看过之前，不标记为已验收。
 
 阶段门禁：
 
-- 第 6 轮测试包已生成。已实现轮次的实机验收并入 `P3-17`，不单独返工。用户完成第 9 节确认前，不重复打包，也不宣布第三阶段完成。
+- 第 7～9 轮按顺序推进（若用户要求先做圆环星空，第 9 轮与第 7 轮解耦，仅依赖配置 v4 方案对齐）。最终实机验收汇总在 `P3-23`。
 - Gate 2 未通过不阻止用户明确启动本阶段；Gate 2 状态及第二阶段其他待验收事项继续如实保留。
-- `P3-17` 完成且用户明确确认之前，不得宣布第三阶段完成。
-- 窗口外观、悬停、拖拽、圆环、打开应用和运行小点必须由用户在真实系统确认。
+- `P3-23` 完成且用户明确确认之前，不得宣布第三阶段完成。
+- 窗口外观、悬停、拖拽、圆环星空、自身图标替换、打开应用和运行小点必须由用户在真实系统确认。
 
 ## P3-01：程序坞窗口
 
@@ -419,6 +423,7 @@
 - 同日继续反馈：开合太生硬，打开时图标连闪，拖拽时图标向左上跳。展开和收起改为约 180 毫秒的缩放；调整窗口大小时先藏起内容，避免旧画面留在新窗口里；图标预览在本次运行中复用，加载完成前不显示占位图。拖拽跟随层不再套用圆环图标的缩放位移。长按约半秒弹出「退出」是对照系统程序坞的既有行为，不是这次新加的。
 - 同日再反馈：指针在中央图标上移动时，周围图标不停缩放，并有闪烁和发虚。圆环内侧现在保持原始大小，只有靠近应用图标才放大；放大只用一次缩放，避免位图被连续放大后发虚。
 - 2026-11-23 悬浮球改为立体阴阳球：先按竖轴转动，随后改为绕 Z 轴在屏幕平面内转动。指针悬停时停止，离开后继续。齿轮仍在小球右下角。
+- 2026-11-23 完成 `docs/OPTIMIZATION.md` 第 1～6 轮全部代码与视觉优化后重新构建同一个测试包 `src-tauri/target/release/bundle/macos/Icon Manager P3-17.app`：体积由 53 MB 降至 **37.28 MiB**（37M），`codesign --verify --deep --strict` 通过，46 项 Rust 单元测试与前端检查通过，Info.plist 与二进制安全检查无新增敏感权限或禁止字符串；包内含 26 张 1024×1024 规整 PNG 与 5 张 ICNS。以下实机验收清单同步覆盖优化项（F-1～F-5、C-1、UI-1～UI-6）。
 
 ### 实机验收清单
 
@@ -463,12 +468,220 @@
 - 包内素材与当前源码一致。相对 P3-10，GPT 有一张图被替换；已保存副本不会自动更新。
 - 未打开图形界面。第 9 节由用户按本任务下的实机验收清单确认。
 
+## P3-18：Icon Manager 自身图标套系与默认应用图标（第 7 轮）
+
+**状态：** [x] 已完成（2026-11-25）
+
+**目标：** 为 Icon Manager 设计并落盘 11 张「方案 4：方标核心 + 双向星轨环」内置 PNG（1024×1024 RGBA 透明圆角方标），并用选定主图替换默认的 Tauri 应用图标。
+
+任务：
+
+- [x] 收录并规整全部 11 张 1024×1024 RGBA 透明圆角方标 PNG（「方标核心 + 双向星轨环」主体）放入 `src-tauri/resources/builtin-icons/icon-manager/`，并移除前期 3 张旧太极版临时占位图：
+  - 原有 7 种统一风格：`奢华黑金换标星环.png`、`水墨阴阳换标星环.png`、`五行流彩换标星环.png`、`五行流转换标星环.png`、`鎏金祥云换标星环.png`、`墨绿翡翠换标星环.png`、`东京夜色换标星环.png`。
+  - 专属拓展 4 种风格：`朱砂玉玺换标星环.png`、`青花瓷韵换标星环.png`、`紫微星盘换标星环.png`、`极光液态玻璃换标星环.png`。
+- [x] 在 `src-tauri/src/builtin.rs` 中注册 `("com.iconmanager.app", "icon-manager")`，单元测试严格校验 9 个原有应用各 7 张、`com.iconmanager.app` 恰好 11 张且均为 PNG。
+- [x] 使用 `奢华黑金换标星环.png` 重新生成 `src-tauri/icons/` 下的 `icon.icns`、`icon.png`、`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.ico` 与 `Square*Logo.png` / `StoreLogo.png`，替换原 Tauri 默认图标。
+- [x] 运行 `file`、`sips`、`cargo test --offline --lib` 与 `cargo clippy --offline --lib` 验证全部 11 张资源与新包图标正常。
+
+验收：
+
+- [x] 全部 11 张新版「方标核心 + 双向星轨环」PNG 均为 1024×1024 RGBA 透明圆角方标，边缘干净，风格与比例完全统一。
+- [x] `src-tauri/icons/icon.icns` 等已按新版主图更新，`sips` 验证为 1024×1024 `icns`，Rust 编译与 47 项单元测试通过。
+- [x] 用户已确认并提交全部 11 张新版套系风格与主图（打包后实机图标观感随 `P3-23` 统一验收）。
+
+### 第七轮验证记录（2026-11-25）
+
+- 已删除前期 3 张旧太极版临时占位图，将用户生成的全部 11 张方案 4 原图按既有 `antigravity` 透明圆角蒙版规整为 1024×1024 RGBA 透明 PNG 存入 `src-tauri/resources/builtin-icons/icon-manager/`；`file` 验证 11 张全部为 `PNG image data, 1024 x 1024, 8-bit/color RGBA, non-interlaced`，抽查深色、白瓷、浅银玻璃边缘均无白边或裁切瑕疵。
+- `src-tauri/icons/` 全套图标已由 `奢华黑金换标星环.png` 重新生成；沙箱内 `/usr/bin/iconutil` 报 `Invalid Iconset`，由 Pillow `ICNS` 写入器生成 `icon.icns`（1,589,057 字节），`sips -g pixelWidth -g pixelHeight -g format src-tauri/icons/icon.icns` 验证通过（1024×1024，`icns`）。
+- `cargo test --offline --lib` 通过（47 passed, 0 failed），其中 `builtin::tests::bundled_resources_match_every_registered_app_with_expected_pngs` 严格校验 `com.iconmanager.app` 恰好 11 张 PNG、其余 9 个应用各 7 张 PNG。
+- `cargo clippy --offline --lib` 通过，保持既有的 6 项警告，无新增警告。
+
+依赖：用户确认主图与风格（已满足）。
+
+---
+
+## P3-19：自身图标管理后端模型、保护与原生同步（第 8 轮）
+
+**状态：** [x] 已随 `P3-23` 验收通过（2026-11-27）
+
+**目标：** 在 Rust 后端实现 Icon Manager 自身记录的数据结构、旧配置迁移、删除/重排保护、动态 `.app` 路径识别及原生图标应用/恢复。
+
+任务：
+
+- [x] `src-tauri/src/model.rs`：将 `CURRENT_SCHEMA_VERSION` 升级为 `4`；为 `AppEntry` 增加 `#[serde(default)] pub is_self: bool`；为 `IconConfig` 同步增加 `#[serde(default)] pub dock_ring_style: DockRingStyle`（与第 9 轮统一 v4 迁移，避免连续多次升级版本号）。
+- [x] 校验约束：最多允许 1 条 `is_self == true` 记录且必须位于索引 `0`；`is_self == true` 时允许开发模式 `app_path` 为空字符串，普通记录仍强制要求绝对 `.app` 路径；兼容解析 v1～v3 旧配置，损坏或版本 `> 4` 的配置仍原样保留不覆盖。
+- [x] 自动初始化与路径同步：目录加载时若缺少自身记录，自动在索引 `0` 创建 `Icon Manager`（`is_self: true`、`bundle_id: Some("com.iconmanager.app")`），并复制 `builtin-icons/icon-manager/` 全部素材入托管目录（仅初始化一次，不覆盖用户后续编辑）；若当前运行在 `.app` 包内，动态同步其 `app_path` 为当前规范 `.app` 路径。
+- [x] 写操作保护：
+  - `delete_managed_app` 拒绝删除 `is_self == true` 的记录。
+  - `update_managed_app` 禁止将自身记录改绑到其他 `.app` 路径，仅允许修改图标集合、名称和选中项。
+  - 手动新增/检查 `.app` 仍保留 `is_current_app_bundle` 与 `com.iconmanager.app` 拦截，防止重复添加自身。
+  - `reorder_managed_apps` 仅重排非自身应用并强制保持自身在索引 `0`，拒绝移除或移动自身项。
+- [x] 原生应用、恢复与启动同步（`src-tauri/src/icon.rs`、`catalog.rs`、`lib.rs`、`Cargo.toml`）：
+  - 自身记录执行「应用」时，必须使用运行期动态解析的当前 `.app` 包路径调用 `NSWorkspace.setIcon(_:forFile:options:)`，同时在主线程调用 `NSApplication.sharedApplication().setApplicationIconImage` 立即更新运行期图标；不修改 `.app/Contents`，不提权。
+  - 自身记录执行「恢复」时，对当前 `.app` 包调用 `NSWorkspace.setIcon(None, ...)` 并调用 `NSApplication.sharedApplication().setApplicationIconImage(None)`，清除 `lastAppliedIconId` / `lastAppliedAt`，保留素材。
+  - 开发模式（`current_exe()` 不在 `.app` 包内）：单个应用/恢复返回明确错误（说明仅打包 `.app` 可替换），不写成功记录；「全部应用」中将自身记为**跳过**并说明原因。
+  - 应用启动时：若自身记录存在有效 `lastAppliedIconId` 且对应托管图标可解码，在主线程调用 `NSApplication.sharedApplication().setApplicationIconImage` 恢复运行期图标显示。
+- [x] 编写 Rust 单元测试覆盖：v3→v4 迁移、首次自动创建自身项与内置图标导入、禁止删除/移动/重复添加自身、开发模式跳过与不记录成功、损坏配置不覆盖。
+
+验收：
+
+- [x] `cargo test --offline --lib` 与 `cargo clippy --offline --lib` 通过（54 项单元测试全过，无新增 Clippy 警告）。
+- [ ] 打包版对自身点击应用/恢复及重启后的真实表现留待 `P3-23` 人工验收。
+
+依赖：`P3-18`（已满足）。
+
+---
+
+## P3-20：自身图标管理前端列表置顶与程序坞过滤（第 8 轮）
+
+**状态：** [x] 已随 `P3-23` 验收通过（2026-11-27）
+
+**目标：** 在前端「图标设置」置顶展示并保护 Icon Manager 自身项，同时确保自有程序坞横条、悬浮球圆环和阴阳球外观不受侵入。
+
+任务：
+
+- [x] 更新 `src/types/models.ts` 与 `src/catalog.ts`，透传 `isSelf` 字段。
+- [x] `src/pages/AppListPage.tsx`、`src/IconSettings.tsx` 与 `src/pages/AppEditorPage.tsx`：
+  - 自身记录固定渲染在列表第一项，显示「本应用」标识徽章。
+  - 隐藏自身记录的删除入口；进入编辑页时锁定目标应用选择区（不可重新选择或拖入其他 `.app`，不可删除记录），保留图标增删、改名与选中操作。
+  - 开发模式无 `.app` 路径时，路径位置显示清晰说明（“开发模式：打包后将自动指向 Icon Manager.app”），不误显示为“路径失效”。
+- [x] `src/Dock.tsx`（及 `src/hooks/useSortDrag.ts`）：
+  - 自有程序坞横条和悬浮球圆环外圈仅渲染 `!app.isSelf` 的应用。
+  - 拖拽排序提交顺序时，只操作非自身应用并由后端保持自身项固定在第 0 位，确保排序不影响自身项且不丢失自身项。
+  - 保持 `YinYangBall`（收起悬浮球与圆环中央）完全不变。
+- [x] 运行 `pnpm exec tsc --noEmit`、`pnpm build` 与前端布局测试。
+
+验收：
+
+- [ ] 图标设置第一项为 Icon Manager 且无删除按钮；横条与圆环中不出现 Icon Manager 槽位；阴阳球保持原样（代码实现完成，实机视觉待 `P3-23` 验收）。
+- [x] 类型检查、构建与布局测试通过。
+
+### 第八轮验证记录（2026-11-25）
+
+- `pnpm exec tsc --noEmit` 通过。
+- `pnpm build` 通过（43 modules，生成 `dist`）。
+- `node --experimental-strip-types src/dock-layout.test.ts` 通过。
+- `cargo test --manifest-path src-tauri/Cargo.toml --offline --lib` 通过（54 passed, 0 failed），新增 7 项单元测试覆盖 v3→v4 迁移、`DockRingStyle` 默认值与未知值拒绝、`is_self` 位置与路径校验、`current_app_bundle_from_exe` 动态包解析、首次自动初始化 11 张内置图标及用户编辑不覆盖、删除/改绑/重复添加/重排保护、开发模式单次拒绝与批量跳过、临时 `.app` 打包模式应用与恢复，以及损坏或 v5 配置原样保留不覆盖。
+- `cargo clippy --manifest-path src-tauri/Cargo.toml --offline --lib` 通过，仅保留既有的 6 项历史警告，无新增警告。
+- 未启动图形界面或构建新包；打包模式 `NSWorkspace.setIcon` 与 `NSApplication.setApplicationIconImage` 实机表现留待 `P3-23` 人工验收。
+
+依赖：`P3-19`。
+
+---
+
+## P3-21：圆环风格配置与通用设置开关（第 9 轮）
+
+**状态：** [x] 已随 `P3-23` 验收通过（2026-11-27）
+
+**目标：** 持久化「圆环风格」配置并在「通用设置」提供三选一即时切换入口。
+
+任务：
+
+- [x] 在 Rust 模型（`src-tauri/src/model.rs`）与存储/命令中支持 `DockRingStyle`：`classic`（经典墨盘）、`starfield`（深空星海）、`astrolabe`（浑天星盘，默认）。
+- [x] 新增受控读取/保存命令（`get_dock_ring_style` / `set_dock_ring_style`），切换后立即原子写入 `config.json` 并通知圆环视图生效。
+- [x] `src/DockSettings.tsx`（通用设置标签）：在「显示方式」下方增加「圆环风格」单选组（浑天星盘 / 深空星海 / 经典墨盘），附简短直观说明并注明用于悬浮球圆环。
+- [x] 单元测试覆盖 `dockRingStyle` 序列化、旧配置默认值迁移、未知枚举值拒绝且不覆盖原配置。
+
+验收：
+
+- [ ] 切换三种风格立即生效，重启后记住选择（代码实现完成，实机表现待 `P3-23` 人工验收）。
+- [x] 旧配置迁移默认选中「浑天星盘」，且原有应用、位置和显示方式完整保留。
+
+依赖：`P3-19`（已满足）。
+
+---
+
+## P3-22：悬浮球圆环星空 / 星系视觉与微交互（第 9 轮）
+
+**状态：** [x] 已随 `P3-23` 验收通过（2026-11-27）
+
+**目标：** 实现「深空星海」与「浑天星盘」的星空底盘、视差景深、流光星轨、星核日冕、偶发流星、约 260ms 星系旋展与悬停微星光线/运行亮星，同时保证经典墨盘完整保留与零交互干扰。
+
+任务：
+
+- [x] 在 `src/Dock.tsx`、`src/dock.css`、`src/dock-layout.ts` 与轻量组件 `src/components/RingStarfield.tsx` 实现三种风格渲染：
+  - `classic`：保持原版简洁半透明墨盘、静态金轨、180ms 缩放展开与普通运行金点。
+  - `starfield`：深邃玄蓝/墨黑星云渐变底盘 + 多层错峰闪烁星尘（轻量 SVG/CSS）+ 跟随指针的约 3.4px 轻柔反向视差 + 裁切在圆盘内的偶发极细流星 + 极淡星轨。
+  - `astrolabe`：在 `starfield` 基础上叠加刻度/流光双星轨、沿轨缓行的金色巡星光点、展开态中心阴阳球外缘的柔和星核日冕光晕。
+- [x] 星空风格（`starfield` / `astrolabe`）默认成套启用的动效与微交互：
+  - **星系绽放（~260ms）**：展开时中心扩散一道极细金色星波，外圈应用图标带约 18° 柔和弧线旋展落位，落位后静止；收起时 170ms 快速收敛。
+  - **悬停聚焦星线**：指针悬停某个圆环图标时，从圆心向该图标浮现极淡金色星光线并附柔和星辉；拖拽排序或菜单打开期间自动隐藏星线。
+  - **运行亮星**：运行中状态小点呈微弱呼吸星芒。
+- [x] 安全与性能约束：
+  - 全部背景/星轨/流星/星线层设 `pointer-events: none` 且裁切在圆盘边界内，不拦截单击、右键、悬停放大与拖拽排序。
+  - 圆环收起时卸载星空组件并停止动画，无空闲耗电。
+  - `@media (prefers-reduced-motion: reduce)` 下关闭视差、旋展角度、轨道流光、流星和呼吸闪烁，保留静态星空。
+  - 横条程序坞与阴阳球外观保持不变。
+- [x] 运行 `pnpm exec tsc --noEmit`、`pnpm build`、`node --experimental-strip-types src/dock-layout.test.ts` 验证无回归。
+
+验收：
+
+- [x] 类型检查、前端构建与布局测试通过。
+- [ ] 视觉流畅度、视差手感、旋展节奏、悬停星线及拖拽零干扰由 `P3-23` 实机人工验收。
+
+### 第九轮验证记录（2026-11-25）
+
+- `pnpm exec tsc --noEmit` 通过。
+- `pnpm build` 通过（44 modules，生成 `dist`）。
+- `node --experimental-strip-types src/dock-layout.test.ts` 通过，新增覆盖 `ringBloomOffsets` 旋展起点与中段弧线偏移计算。
+- `cargo test --manifest-path src-tauri/Cargo.toml --offline --lib` 通过（55 passed, 0 failed），`storage.rs` 新增 `ring_style_persists_with_existing_data_and_rejects_unknown_value_without_overwriting`，验证三种枚举值持久化、保留已有应用/位置/显示方式及未知 `dockRingStyle` 枚举值拒绝且不覆盖原配置。
+- `cargo clippy --manifest-path src-tauri/Cargo.toml --offline --lib` 通过，仅保留既有的 6 项历史警告，无新增警告。
+- 未启动图形界面或构建新包；三种圆环风格的实机渲染、视差与动效手感、拖拽零干扰及耗电情况将在第 10 轮 `P3-23` 打包后一并人工验收。
+
+依赖：`P3-21`。
+
+---
+
+## P3-23：按 v1.4 打包与完整人工验收（第 10 轮）
+
+**状态：** [x] 已完成（2026-11-27 用户确认实机整体验收通过）
+
+**目标：** 将 v1.3 既有改动与 v1.4 新增的自身图标管理、新应用包默认图标、圆环星空风格一并打包验证，并输出完整实机验收清单。
+
+任务：
+
+- [x] 运行全量检查：`pnpm exec tsc --noEmit`、`pnpm build`、`node --experimental-strip-types src/dock-layout.test.ts`、`cargo test --offline --lib`、`cargo clippy --offline --lib`。
+- [x] 构建新的本地 ad hoc 签名测试包（保留旧包对照），执行 `codesign --verify --deep --strict`、包内资源核对及 Info.plist / 二进制安全核查。
+- [x] 按 `docs/PRD-PHASE3.md` v1.4 第 9 节输出完整实机验收清单，重点包含：
+  - 自身图标管理（置顶不可删、11 张内置「方标核心 + 双向星轨环」图标、打包版应用/恢复、系统程序坞与 `Cmd+Tab` 实时更新、重启保持、批量应用、新 `.app` 默认图标）。
+  - 悬浮球圆环风格切换（经典墨盘 / 深空星海 / 浑天星盘）、星系旋展、指针视差、悬停星线、运行亮星、拖拽排序无干扰与收起耗电观察。
+  - 原有横条与悬浮球全部核心交互与安全权限回归。
+- [x] 用户确认前，阶段状态保持未完成。
+
+验收：
+
+- [x] 新测试包通过构建、签名与安全检查。
+- [x] 用户于 2026-11-27 明确确认 `Icon Manager P3-23.app` 整体实机验收通过。
+
+### 第十轮构建与检查（2026-11-25）
+
+- 全量自动化检查：`pnpm exec tsc --noEmit`、`pnpm build`（44 modules）、`node --experimental-strip-types src/dock-layout.test.ts` 通过；`cargo test --manifest-path src-tauri/Cargo.toml --offline --lib` 通过（55 passed, 0 failed）；`cargo clippy --manifest-path src-tauri/Cargo.toml --offline --lib` 通过（仅保留既有 6 项历史警告，无新增）。
+- 本地打包：`CARGO_NET_OFFLINE=true pnpm exec tauri build --bundles app --config '{"productName":"Icon Manager P3-23","bundle":{"macOS":{"signingIdentity":"-"}}}'` 成功，生成 Apple Silicon 本地测试包 `src-tauri/target/release/bundle/macos/Icon Manager P3-23.app`（81.45 MiB / `du -sh` 82M），原有 `Icon Manager.app` 仍保留在同目录。
+- 签名与权限核查：`codesign --verify --deep --strict --verbose=2` 通过（`valid on disk`、`satisfies its Designated Requirement`）；`codesign -dv --entitlements -` 确认 `Identifier=com.iconmanager.app`、ad hoc + Hardened Runtime 签名、未公证、entitlements 为空、`Sealed Resources version=2 rules=13 files=75`。
+- `Info.plist` 与安全核查：仅含既有 `NSAppBundlesUsageDescription`（`仅在您手动应用、批量应用或恢复图标时，Icon Manager 需要修改所选应用。`），无辅助功能、屏幕录制、自动化说明或开机启动项；`src-tauri/capabilities/dock.json` 仅包含 `core:event:allow-listen`、`core:event:allow-unlisten`、`dialog:allow-open`；主二进制 `Contents/MacOS/icon-manager` 的 `strings` 扫描未出现 `killall`、`lsregister`、`com.apple.dock`、`osascript`、`AXIsProcessTrusted`、`CGRequestScreenCaptureAccess`、`LaunchAgents`、`LaunchDaemon`。
+- 包内资源与默认图标核对：`Contents/Resources/icon.icns` 与 `src-tauri/icons/icon.icns` 逐字节一致（`sips` 验证 1024×1024 `icns`）；`diff -rq -x '.DS_Store'` 确认包内 `Contents/Resources/resources/builtin-icons` 与源码目录逐文件一致，共 74 张 PNG（9 个原有应用各 7 张 + `icon-manager` 11 张）。
+
+### v1.4 实机验收清单
+
+1. **启动与前置准备。** 先用 `⌘Q` 完全退出旧版或开发版 Icon Manager。本包与旧版共用配置目录 `~/Library/Application Support/com.iconmanager.app`，首次启动会自动将旧配置升级为 `schemaVersion: 4`（如需保留回退旧版能力，请先备份该目录）。在 Finder 打开 `src-tauri/target/release/bundle/macos/Icon Manager P3-23.app`（ad hoc 签名未公证，若系统拦截请右键「打开」），确认新应用默认图标已替换为新版黑金「方标核心 + 双向星轨环」。
+2. **自身图标管理（v1.4）。** 打开设置 →「图标设置」：确认第一项固定为 **Icon Manager** 且带「本应用」徽章，自动带入全部 11 张「方标核心 + 双向星轨环」PNG，展开后无「删除记录」按钮；进入编辑页确认目标应用已锁定、不可改绑为其他 `.app`；确认自有程序坞横条与圆环外圈均不显示 Icon Manager，收起态和圆环中心阴阳球外观保持不变。选中一张自身图标点击「应用」，确认 Finder 中的 `Icon Manager P3-23.app`、运行中系统程序坞与 `Cmd+Tab` 图标立即更新；重启应用确认运行期图标仍保持；确认后点击「恢复」检查图标恢复默认且 11 张素材保留；测试「全部应用」确认包含自身且其他可写应用正常执行（取消确认则不改任何系统图标）。
+3. **圆环风格与星空微交互（v1.4）。** 打开设置 →「通用设置」，确认「圆环风格」三选一（**浑天星盘**（默认）/ **深空星海** / **经典墨盘**）即时生效且重启后记住选择，横条程序坞外观不受影响：
+   - 切换「浑天星盘 / 深空星海」：单击悬浮球原地展开时观察 ~260ms 中心星波与外圈 ~18° 星系旋展，落位后静止；移动指针观察星云星尘 2～4px 轻柔反向视差、偶发细流星（裁切于圆盘内）；悬停图标观察金色星光线与柔和星辉；运行中应用下方呈微弱呼吸亮星；在圆环上单击、右键退出、悬停放大及拖拽排序均不被星空层遮挡（拖拽期间自动隐藏星线）。
+   - 切换「经典墨盘」：确认回归原版简洁半透明墨盘、静态金轨与 180ms 缩放展开。
+   - 收起成阴阳球或切回横条模式后，观察活动监视器中本应用无明显空闲高耗电。
+4. **程序坞横条与悬浮球基础交互回归。** 检查横条默认底居中、任意拖动并重启保持位置、多显示器拔插/分辨率变化可找回、Ctrl+左右切换普通桌面空间可见（记录全屏空间可见结果）；单击未运行应用跳动打开并出现小点，单击已运行非前台副本将其带到前面且同 Bundle ID 另一副本不被混淆/误激活；悬停邻近放大、移开恢复；拖拽换位松手不打开、拖出取消不删除且顺序与图标设置一致；右键 / Control+点击 / 长按半秒运行中应用可「退出」，按住 Option 变为「强制退出」（未运行时不弹菜单，状态不确定时不退出）；悬浮球任意拖拽、悬停不展开、单击原地展开、数量增多时加大半径或分双圈、按 Esc/点中心/失焦收起回原位（打开设置/文件选择/排序时不收起）。
+5. **图标管理异常与安全边界。** 测试路径失效重新定位、素材丢失回退系统图标/占位与提示、未保存草稿关闭/切标签的三种确认选择及保存失败保留草稿；确认普通使用全程不弹出辅助功能、屏幕录制或自动化授权提示（若退出操作触发此类提示请记为失败并停止），不新增登录项，也不修改系统程序坞固定项。
+
+依赖：`P3-18`、`P3-20`、`P3-22`（均已满足）。
+
+---
+
 ## 执行说明
 
 开始本阶段后续开发时：
 
-1. 阅读 `docs/PRD-PHASE3.md` v1.2 和本文件。图标交互以系统程序坞为准，不另造一套点击或放大规则。
-2. 第 6 轮测试包已经生成。用户完成实机验收前，不重复打包，也不把第三阶段标成完成。
+1. 阅读 `docs/PRD-PHASE3.md` v1.4 和本文件。图标交互以系统程序坞为准，不另造一套点击或放大规则；自身图标管理不修改 `.app/Contents` 或代码签名；星空视觉不引入 WebGL 或后台常驻耗电。
+2. 每次开发只执行一轮（第 7 轮 `P3-18` → 第 8 轮 `P3-19`～`P3-20` → 第 9 轮 `P3-21`～`P3-22` → 第 10 轮 `P3-23`），除非用户明确指定轮次或任务 ID。
 3. 能自动化的测试必须真实执行。
-4. 窗口和系统交互未由用户看过之前，不标记为已验收。
+4. 窗口、星空动画、自身图标替换和系统交互未由用户看过之前，不标记为已验收。
 5. 更新本文件中的轮次、各任务状态及证据，以及 `docs/TASKS.md` 的当前阶段说明。
