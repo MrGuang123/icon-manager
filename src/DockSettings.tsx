@@ -30,6 +30,7 @@ type DockSettingsProps = {
   reload: () => Promise<void>;
   initialTab?: SettingsTab;
   focus: FocusTimerController;
+  keyOrbitAvailable: boolean;
   mode: DockDisplayMode;
   onModeChanged: (mode: DockDisplayMode) => void;
   ringStyle: DockRingStyle;
@@ -66,6 +67,7 @@ export function DockSettings({
   reload,
   initialTab = "icons",
   focus,
+  keyOrbitAvailable,
   mode,
   onModeChanged,
   ringStyle,
@@ -218,7 +220,7 @@ export function DockSettings({
         {tab === "icons" ? (
           <IconSettings ref={management} apps={apps} loading={loading} loadError={loadError} reload={reload} />
         ) : tab === "tools" ? (
-          <DeveloperTools focus={focus} />
+          <DeveloperTools focus={focus} keyOrbitAvailable={keyOrbitAvailable} />
         ) : (
           <div className="dock-general-settings">
             <fieldset className="dock-mode-field" disabled={savingMode}>

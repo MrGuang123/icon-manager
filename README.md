@@ -24,6 +24,7 @@
 ### 3. 阴阳球专注钟与开发效率工具
 
 - **极简专注钟 / 护眼提醒**：外缘采用与进度弧等宽的墨绿底环 + 单色暖金弧 + 头部彩色半透明闪烁小光圈，支持 `25 / 45 / 60` 分钟预设及 `1～180` 分钟自定义、暂停/恢复及温和护眼提醒（未开启时零后台轮询）；
+- **按键环绕预览**可在开发版的「效率工具」中手动开启。收起悬浮球后，在专用预览区按键，字符会沿光雾轨道移动，停输后滑行渐隐。`⌘`、`⇧`、`⌥`、`⌃` 使用淡蓝紫字面和独立细光边。[功能需求与验收状态](docs/PRD-KEYSTROKE-ORBIT.md)
 - **效率工具抽屉**（纯本地计算，绝不联网或执行 Shell）：
   - **时间戳与日期互转**（秒 / 毫秒、本地 / UTC / ISO 8601）；
   - **编解码与格式化**（JSON 美化压缩与定位纠错、完整 UTF-8 Base64/Base64URL、URL 编解码、JWT Header/Payload 本地只读解码）；
@@ -89,6 +90,7 @@ pnpm build              # 前端 TypeScript 检查与 Vite 构建
 ```bash
 pnpm exec tsc --noEmit
 node --experimental-strip-types src/dock-layout.test.ts
+node --experimental-strip-types src/key-orbit-layout.test.ts
 node --experimental-strip-types src/utils/focusTimer.test.ts
 node --experimental-strip-types src/utils/devTools.test.ts
 node --experimental-strip-types src/utils/updaterState.test.ts

@@ -1,0 +1,160 @@
+html.key-orbit-surface,
+.key-orbit-surface body,
+.key-orbit-surface #root {
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+}
+
+.key-orbit-surface body::before {
+  content: none;
+}
+
+.key-orbit {
+  position: fixed;
+  inset: 0;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
+
+.key-orbit-mist-layers,
+.key-orbit-mist-layer,
+.key-orbit-lights {
+  position: absolute;
+  inset: 0;
+}
+
+.key-orbit-mist-layers {
+  z-index: 0;
+}
+
+.key-orbit-mist-layer.is-rear {
+  --ball-mask: radial-gradient(
+    circle at var(--orbit-center-x) var(--orbit-center-y),
+    transparent calc(var(--orbit-ball-radius) - 1px),
+    #000 calc(var(--orbit-ball-radius) + 1px)
+  );
+  -webkit-mask-image: var(--ball-mask);
+  mask-image: var(--ball-mask);
+  opacity: 0.78;
+}
+
+.key-orbit-mist {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.key-orbit-mist-haze {
+  stroke-width: 5;
+  opacity: 0.44;
+}
+
+.key-orbit-mist-line {
+  stroke-width: 0.95;
+  filter: blur(0.3px);
+}
+
+.key-orbit-lights {
+  display: block;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+}
+
+.key-orbit-wake {
+  --orbit-wake-line: rgba(249, 230, 193, 0.81);
+  --orbit-wake-halo: rgba(205, 163, 105, 0.42);
+}
+
+.key-orbit-wake.is-modifier {
+  --orbit-wake-line: rgba(224, 214, 255, 0.85);
+  --orbit-wake-halo: rgba(155, 141, 213, 0.46);
+}
+
+.key-orbit-wake path {
+  fill: none;
+  stroke: var(--orbit-wake-line);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-dasharray: 17 100;
+  animation: key-orbit-wake var(--orbit-wake-duration) ease-out both;
+}
+
+.key-orbit-wake .key-orbit-wake-glow {
+  stroke: var(--orbit-wake-halo);
+  stroke-width: 4.8;
+  filter: blur(2.8px);
+}
+
+@keyframes key-orbit-wake {
+  0% { opacity: 0; stroke-dashoffset: 13; }
+  22% { opacity: 0.9; stroke-dashoffset: 0; }
+  100% { opacity: 0; stroke-dashoffset: -23; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .key-orbit-wake path {
+    stroke-dashoffset: 0;
+    animation-name: key-orbit-wake-static;
+  }
+}
+
+@keyframes key-orbit-wake-static {
+  0%, 100% { opacity: 0; }
+  22% { opacity: 0.7; }
+}
+
+.key-orbit-glyph {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font: 600 20px/1.14 "SF Mono", Menlo, ui-monospace, monospace;
+  white-space: nowrap;
+  filter: blur(var(--orbit-glyph-blur, 0))
+    drop-shadow(0 0.8px 1px rgba(19, 14, 20, 0.88))
+    drop-shadow(0 0 3px var(--orbit-glyph-halo, transparent));
+}
+
+.key-orbit-glyph-ink {
+  display: block;
+  color: var(--orbit-glyph-ink);
+}
+
+.key-orbit-glyph.is-modifier {
+  font-size: 16px;
+  line-height: 1.16;
+}
+
+.key-orbit-glyph.is-modifier::before {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border: 0.75px solid transparent;
+  border-top-color: var(--orbit-glyph-highlight);
+  border-bottom-color: var(--orbit-glyph-base);
+  border-radius: 50%;
+  opacity: 0.65;
+  transform: translate(-50%, -50%) rotate(-27deg);
+  content: "";
+}
+
+@supports (-webkit-background-clip: text) {
+  .key-orbit-glyph-ink {
+    background-image: linear-gradient(
+      166deg,
+      var(--orbit-glyph-highlight) 16%,
+      var(--orbit-glyph-ink) 49%,
+      var(--orbit-glyph-base) 94%
+    );
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+}

@@ -1,12 +1,14 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { Dock } from "./Dock";
+import { KeyOrbit } from "./KeyOrbit";
 import "./index.css";
 
-document.documentElement.classList.add("dock-surface");
+const isKeyOrbit = new URLSearchParams(window.location.search).get("view") === "key-orbit";
+document.documentElement.classList.add(isKeyOrbit ? "key-orbit-surface" : "dock-surface");
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <Dock />
+    {isKeyOrbit ? <KeyOrbit /> : <Dock />}
   </React.StrictMode>,
 );

@@ -1047,6 +1047,7 @@ export function Dock() {
           reload={reload}
           initialTab={requestedTab}
           focus={focus}
+          keyOrbitAvailable={mode === "ball" && !showRing}
           mode={mode}
           onModeChanged={(next) => dispatch({ type: "setMode", mode: next })}
           ringStyle={ringStyle}

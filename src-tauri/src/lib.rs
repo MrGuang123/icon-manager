@@ -4,6 +4,7 @@ mod dock_apps;
 mod dock_window;
 mod error;
 mod icon;
+mod key_orbit_window;
 mod model;
 #[cfg(test)]
 mod security;
@@ -29,6 +30,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .manage(dock_window::DockWindowState::default())
+        .manage(key_orbit_window::KeyOrbitState::default())
         .on_menu_event(|app, event| {
             dock_window::handle_context_menu_event(app, event.id().as_ref());
         })
@@ -70,6 +72,9 @@ pub fn run() {
             updater::open_release_page,
             dock_window::begin_dock_drag,
             dock_window::finish_dock_drag,
+            key_orbit_window::set_key_orbit_enabled,
+            key_orbit_window::push_key_orbit_glyph,
+            key_orbit_window::key_orbit_ready,
             dock_apps::dock_running_apps,
             dock_apps::launch_dock_app,
             dock_apps::quit_dock_app,

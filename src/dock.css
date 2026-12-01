@@ -1345,6 +1345,11 @@ html.dock-surface,
   line-height: 1.4;
 }
 
+.dev-key-orbit-input {
+  display: grid;
+  gap: 6px;
+}
+
 .dev-focus-clock {
   padding: 3px 10px;
   border: 1px solid rgba(var(--gold-rgb), 0.45);

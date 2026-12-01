@@ -303,6 +303,15 @@ pub fn setup(
         native.orderFrontRegardless();
     })?;
 
+    let dock = window.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Moved(_))
+            && let Some(mtm) = MainThreadMarker::new()
+        {
+            let _ = crate::key_orbit_window::sync_from_dock(&dock, mtm);
+        }
+    });
+
     let handle = app.clone();
     let callback = RcBlock::new(move |_| {
         if let (Some(window), Some(mtm)) = (
@@ -363,8 +372,32 @@ fn layout(
             .0
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(layout.clone());
+        let _ = crate::key_orbit_window::sync_from_dock(window, mtm);
         Ok(layout)
     })?
+}
+
+pub fn key_orbit_anchor(
+    window: &WebviewWindow,
+    mtm: MainThreadMarker,
+) -> Result<Option<(NSPoint, NSRect, isize)>, AppError> {
+    with_window(window, mtm, |native, mtm| {
+        let layout = current_layout(window)?;
+        if !matches!(layout.view, DockView::Ball | DockView::BallSettings) {
+            return None;
+        }
+        let ball = layout.dock.screen_rect(native.frame());
+        let center = NSPoint::new(
+            ball.origin.x + ball.size.width / 2.0,
+            ball.origin.y + ball.size.height / 2.0,
+        );
+        let screens = NSScreen::screens(mtm);
+        let screen = screens
+            .iter()
+            .map(|screen| screen.visibleFrame())
+            .find(|frame| contains(*frame, center))?;
+        Some((center, screen, native.level()))
+    })
 }
 
 #[tauri::command]

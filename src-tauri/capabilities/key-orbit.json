@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "key-orbit",
+  "description": "Receive only the local keystroke overlay display events",
+  "windows": ["key-orbit"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}
