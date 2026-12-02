@@ -1,19 +1,29 @@
 import assert from "node:assert/strict";
 import {
-  currentGlyphSlot,
+  computeMistOpacity,
+  currentGlyphDistance,
   glyphDeparture,
+  glyphMotionTrail,
+  glyphPairStep,
   GLYPH_FADE_MS,
   GLYPH_LIFETIME_MS,
   makeOrbitTrack,
+  maxOrbitArcDistance,
   MAX_ORBIT_GLYPHS,
+  MIST_FADE_MS,
   ORBIT_IDLE_FADE_MS,
   ORBIT_IDLE_MS,
+  orbitArcSegmentPath,
   pointOnOrbit,
+  pointOnOrbitAtDistance,
   pushOrbitGlyph,
+  resumeMistStart,
   startIdleRetirement,
+  trimGlyphsToTrack,
   visibleGlyphs,
   type OrbitGlyph,
 } from "./key-orbit-layout.ts";
+import { getKeyOrbitTheme, KEY_ORBIT_THEMES } from "./key-orbit-themes.ts";
 
 const layout = {
   centerX: 90,
@@ -67,15 +77,68 @@ assert.equal(visibleGlyphs(glyphs, 45 * 17 + GLYPH_LIFETIME_MS).length, 0);
 
 const first = pushOrbitGlyph([], 1, "C", 0, 16, false);
 const next = pushOrbitGlyph(first, 2, "C", 30, 16, false);
-const current = currentGlyphSlot(next[1], 55);
-assert.ok(current > 0 && current < 1);
+const stepCC = glyphPairStep("C", "C");
+const current = currentGlyphDistance(next[1], 55);
+assert.ok(current > 0 && current < stepCC);
 const latest = pushOrbitGlyph(next, 3, "#", 55, 16, false);
-assert.equal(currentGlyphSlot(latest[2], 55), current);
-assert.equal(currentGlyphSlot(latest[2], 205), 2);
-assert.equal(currentGlyphSlot(latest[2], 605), 2);
+assert.ok(Math.abs(currentGlyphDistance(latest[2], 55) - current) < 1e-12);
+assert.equal(currentGlyphDistance(latest[2], 205), stepCC + glyphPairStep("#", "C"));
+assert.equal(currentGlyphDistance(latest[2], 605), stepCC + glyphPairStep("#", "C"));
 assert.equal(pushOrbitGlyph(latest, 4, "?", 100, 1, false).length, 1);
 assert.equal(pushOrbitGlyph(latest, 4, "?", 100, 0, false).length, 0);
-assert.equal(currentGlyphSlot(pushOrbitGlyph(first, 2, "#", 80, 16, true)[1], 80), 1);
+assert.equal(currentGlyphDistance(pushOrbitGlyph(first, 2, "#", 80, 16, true)[1], 80), glyphPairStep("#", "C"));
+
+// Variable arc spacing on the compact 76x46 track prevents halo/glyph overlap.
+const maxArc = maxOrbitArcDistance(track);
+const modPair = pushOrbitGlyph(
+  pushOrbitGlyph([], 1, "⇧", 0, 16, false, 0, maxArc),
+  2,
+  "⌘",
+  50,
+  16,
+  false,
+  50,
+  maxArc,
+);
+const pModNew = pointOnOrbitAtDistance(track, modPair[0].distance);
+const pModOld = pointOnOrbitAtDistance(track, modPair[1].distance);
+assert.ok(Math.hypot(pModNew.x - pModOld.x, pModNew.y - pModOld.y) >= 42);
+
+const modAndLetter = pushOrbitGlyph(
+  pushOrbitGlyph([], 1, "⌘", 0, 16, false, 0, maxArc),
+  2,
+  "A",
+  50,
+  16,
+  false,
+  50,
+  maxArc,
+);
+const pLetter = pointOnOrbitAtDistance(track, modAndLetter[0].distance);
+const pMod = pointOnOrbitAtDistance(track, modAndLetter[1].distance);
+assert.ok(Math.hypot(pLetter.x - pMod.x, pLetter.y - pMod.y) >= 32);
+
+const letterPair = pushOrbitGlyph(
+  pushOrbitGlyph([], 1, "A", 0, 16, false, 0, maxArc),
+  2,
+  "B",
+  50,
+  16,
+  false,
+  50,
+  maxArc,
+);
+const pB = pointOnOrbitAtDistance(track, letterPair[0].distance);
+const pA = pointOnOrbitAtDistance(track, letterPair[1].distance);
+assert.ok(Math.hypot(pB.x - pA.x, pB.y - pA.y) >= 22);
+
+let bounded: OrbitGlyph[] = [];
+for (let i = 1; i <= 20; i += 1) {
+  bounded = pushOrbitGlyph(bounded, i, i % 3 === 0 ? "⌘" : "A", i * 40, 16, false, i * 40, maxArc);
+}
+assert.ok(bounded.length < 16);
+assert.ok(bounded.every((item) => item.distance <= maxArc));
+assert.equal(trimGlyphsToTrack(bounded, 4, 50).filter((item) => item.distance <= 50).length, trimGlyphsToTrack(bounded, 4, 50).length);
 
 const buffered = pushOrbitGlyph([], 1, "@", 120, 16, false, 0);
 assert.equal(visibleGlyphs(buffered, GLYPH_LIFETIME_MS - 1).length, 1);
@@ -101,5 +164,64 @@ assert.equal(resumed[0].expiresAt, idleAt + 100 + GLYPH_LIFETIME_MS);
 assert.equal(resumed[1].fadeAt, retiring[0].fadeAt);
 assert.equal(resumed[1].expiresAt, retiring[0].expiresAt);
 assert.deepEqual(startIdleRetirement(retiring, idleAt + ORBIT_IDLE_MS), retiring);
+
+// Mist opacity clamps negative rAF deltas and resumes smoothly mid-fade-out.
+assert.equal(computeMistOpacity(1000, 1005, 3005), 0);
+assert.equal(computeMistOpacity(1000, 1000, 3000), 0);
+assert.equal(computeMistOpacity(1000 + MIST_FADE_MS / 2, 1000, 3000), 0.5);
+assert.equal(computeMistOpacity(1000 + MIST_FADE_MS, 1000, 3000), 1);
+assert.equal(computeMistOpacity(3000 + MIST_FADE_MS / 2, 1000, 3000), 0.5);
+assert.equal(computeMistOpacity(3000 + MIST_FADE_MS, 1000, 3000), 0);
+
+const midFadeNow = 3000 + MIST_FADE_MS / 2;
+const resumedStart = resumeMistStart(midFadeNow, 1000, 3000);
+const nextEndsAt = midFadeNow + GLYPH_LIFETIME_MS;
+assert.ok(Math.abs(computeMistOpacity(midFadeNow, resumedStart, nextEndsAt) - 0.5) < 1e-9);
+assert.equal(computeMistOpacity(midFadeNow + MIST_FADE_MS / 2, resumedStart, nextEndsAt), 1);
+assert.equal(resumeMistStart(3000 + MIST_FADE_MS + 10, 1000, 3000), 3000 + MIST_FADE_MS + 10);
+
+// Motion trail renders only during movement/retirement and is null at rest.
+assert.equal(orbitArcSegmentPath(track, 10, 12), null);
+const movedPair = pushOrbitGlyph(
+  pushOrbitGlyph([], 1, "A", 0, 16, false, 0, maxArc),
+  2,
+  "⌘",
+  200,
+  16,
+  false,
+  200,
+  maxArc,
+);
+const movingTrail = glyphMotionTrail(track, movedPair[1], 235, 0);
+assert.ok(movingTrail !== null);
+assert.ok(movingTrail.path.startsWith("M") && movingTrail.path.includes(" L"));
+assert.ok(movingTrail.opacity > 0);
+assert.ok(Math.hypot(movingTrail.endX - movingTrail.startX, movingTrail.endY - movingTrail.startY) > 2);
+assert.equal(glyphMotionTrail(track, movedPair[1], 400, 0), null);
+
+const glidingTrail = glyphMotionTrail(track, movedPair[1], 400, 0.5);
+assert.ok(glidingTrail !== null && glidingTrail.opacity > 0);
+
+// Theme presets expose all 5 distinct palettes and fall back safely to gold.
+assert.deepEqual(
+  KEY_ORBIT_THEMES.map((preset) => preset.id),
+  ["gold", "jade", "frost", "crimson", "aurora"],
+);
+assert.equal(getKeyOrbitTheme(undefined).id, "gold");
+assert.equal(getKeyOrbitTheme("unknown").id, "gold");
+for (const preset of KEY_ORBIT_THEMES) {
+  assert.equal(getKeyOrbitTheme(preset.id), preset);
+  for (const palette of [preset.text, preset.modifier]) {
+    for (const stop of [palette.highlight, palette.ink, palette.base, palette.halo]) {
+      for (const rgb of stop) {
+        assert.equal(rgb.length, 3);
+        assert.ok(rgb.every((channel) => Number.isInteger(channel) && channel >= 0 && channel <= 255));
+      }
+    }
+  }
+  assert.ok(preset.mistFront.tint.startsWith("#"));
+  assert.ok(preset.trailText.head.startsWith("#"));
+  assert.ok(preset.preview.textGradient.includes("linear-gradient"));
+}
 
 console.log("key-orbit-layout tests passed");

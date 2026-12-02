@@ -14,9 +14,11 @@ import {
 } from "react";
 import { catalogError } from "../catalog";
 import {
+  findHoveredIconIndex,
   iconScale,
   insertionIndex,
   placeOnRing,
+  ringQuietRadius,
   ringSlotIndex,
   ringSlotIndexForLayout,
   scaleAroundRing,
@@ -42,10 +44,17 @@ type SortDrag = {
 const SORT_THRESHOLD = 6;
 const HOLD_MS = 500;
 
-function writeScale(slot: HTMLElement, scale: number) {
+function writeHoverState(slot: HTMLElement, scale: number, hovered: boolean) {
   const next = (Math.round(scale * 100) / 100).toFixed(2);
   if (slot.style.getPropertyValue("--dock-scale") !== next) {
     slot.style.setProperty("--dock-scale", next);
+  }
+  if (hovered) {
+    if (slot.dataset.hovered !== "true") {
+      slot.dataset.hovered = "true";
+    }
+  } else if (slot.dataset.hovered !== undefined) {
+    delete slot.dataset.hovered;
   }
 }
 
@@ -62,11 +71,17 @@ export function paintScales(
     ? { x: centerBounds.left + centerBounds.width / 2, y: centerBounds.top + centerBounds.height / 2 }
     : null;
   const icons = slots.map((slot) => {
-    const bounds = slot.getBoundingClientRect();
+    const hitNode = slot.querySelector<HTMLElement>(".dock-app") ?? slot;
+    const bounds = hitNode.getBoundingClientRect();
+    const hitRadius = pointerY === null
+      ? bounds.width / 2
+      : Math.min(bounds.width, bounds.height) / 2;
     return {
       slot,
+      id: slot.dataset.dockId ?? "",
       x: bounds.left + bounds.width / 2,
       y: bounds.top + bounds.height / 2,
+      hitRadius,
     };
   });
   const innerRadius = center && icons.length > 0
@@ -75,19 +90,27 @@ export function paintScales(
   const pointerFromCenter = center && pointerX !== null && pointerY !== null
     ? Math.hypot(pointerX - center.x, pointerY - center.y)
     : null;
-  for (const icon of icons) {
-    const id = icon.slot.dataset.dockId ?? "";
-    if (pointerX === null || id === draggedId) {
-      writeScale(icon.slot, 1);
+  const draggedIndex = draggedId === null
+    ? -1
+    : icons.findIndex((icon) => icon.id === draggedId);
+  const inRingQuietZone = pointerFromCenter !== null && pointerFromCenter <= ringQuietRadius(innerRadius);
+  const hoveredIndex = pointerX === null || inRingQuietZone
+    ? -1
+    : findHoveredIconIndex(icons, pointerX, pointerY, draggedIndex);
+
+  for (let i = 0; i < icons.length; i += 1) {
+    const icon = icons[i];
+    if (i !== hoveredIndex || pointerX === null) {
+      writeHoverState(icon.slot, 1, false);
       continue;
     }
     const distance = pointerY === null
       ? Math.abs(pointerX - icon.x)
       : Math.hypot(pointerX - icon.x, pointerY - icon.y);
-    writeScale(
-      icon.slot,
-      pointerFromCenter === null ? iconScale(distance) : scaleAroundRing(pointerFromCenter, distance, innerRadius),
-    );
+    const scale = pointerFromCenter === null
+      ? iconScale(distance, icon.hitRadius)
+      : scaleAroundRing(pointerFromCenter, distance, innerRadius, icon.hitRadius);
+    writeHoverState(icon.slot, scale, scale > 1);
   }
 }
 

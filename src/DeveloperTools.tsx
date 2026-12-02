@@ -3,7 +3,6 @@ import { catalogError, createSnippet, deleteSnippet, listSnippets, updateSnippet
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { FeedbackBanner, type Feedback } from "./components/FeedbackBanner";
 import { PencilIcon, PlusIcon, TrashIcon } from "./components/Icons";
-import { KeyOrbitPreview } from "./components/KeyOrbitPreview";
 import type { FocusTimerController } from "./hooks/useFocusTimer";
 import type { SnippetEntry } from "./types/models";
 import {
@@ -797,7 +796,7 @@ function UuidAndColorTool({ onCopy }: { onCopy: (label: string, text: string) =>
   );
 }
 
-export function DeveloperTools({ focus, keyOrbitAvailable }: { focus: FocusTimerController; keyOrbitAvailable: boolean }) {
+export function DeveloperTools({ focus }: { focus: FocusTimerController }) {
   const [subTool, setSubTool] = useState<SubTool>("timestamp");
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const copyTimerRef = useRef<number | undefined>(undefined);
@@ -825,12 +824,6 @@ export function DeveloperTools({ focus, keyOrbitAvailable }: { focus: FocusTimer
   return (
     <div className="dev-tools">
       <FocusControlBar focus={focus} />
-      {keyOrbitAvailable ? <KeyOrbitPreview /> : (
-        <section className="dev-card" aria-label="按键环绕预览">
-          <strong className="dev-section-title">按键环绕</strong>
-          <p className="dev-muted">请切换到悬浮球模式，并在球收起时打开效率工具。</p>
-        </section>
-      )}
 
       <div className="dev-subtabs" role="tablist" aria-label="开发微工具">
         {(

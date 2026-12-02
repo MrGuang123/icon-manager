@@ -47,7 +47,7 @@ export function YinYangBall({ focus }: { focus?: YinYangFocusVisual }) {
   ].filter(Boolean).join(" ");
 
   return (
-    <span className="yin-yang">
+    <span className={showRing ? "yin-yang has-focus-ring" : "yin-yang"}>
       <span className="yin-yang-spin">
         <YinYangMark />
       </span>

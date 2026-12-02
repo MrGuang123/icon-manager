@@ -42,17 +42,30 @@ export function isRingView(view: string | undefined): boolean {
   return view === "ring" || view === "ringSettings";
 }
 
-export const MAGNIFY_MAX = 1.4;
-export const MAGNIFY_RANGE = 120;
+export const MAGNIFY_MAX = 1.34;
+export const MAGNIFY_EDGE = 1.2;
+export const MAGNIFY_RANGE = DEFAULT_DOCK_METRICS.ringIcon / 2;
 
-/** Distance from the pointer to an icon center, in pixels. */
-export function iconScale(distance: number): number {
-  if (!Number.isFinite(distance) || distance < 0 || distance >= MAGNIFY_RANGE) {
+export type IconHitTarget = {
+  x: number;
+  y: number;
+  hitRadius: number;
+};
+
+/** Distance from the pointer to an icon center, in pixels. Returns 1 outside `hitRadius`. */
+export function iconScale(distance: number, hitRadius = MAGNIFY_RANGE): number {
+  if (
+    !Number.isFinite(distance)
+    || !Number.isFinite(hitRadius)
+    || hitRadius <= 0
+    || distance < 0
+    || distance > hitRadius
+  ) {
     return 1;
   }
-  const ratio = 1 - distance / MAGNIFY_RANGE;
+  const ratio = 1 - distance / hitRadius;
   const curve = ratio * ratio * (3 - 2 * ratio);
-  return 1 + (MAGNIFY_MAX - 1) * curve;
+  return MAGNIFY_EDGE + (MAGNIFY_MAX - MAGNIFY_EDGE) * curve;
 }
 
 /** Inner part of the ring where moving the pointer should not resize the app icons. */
@@ -66,11 +79,40 @@ export function scaleAroundRing(
   pointerDistanceFromCenter: number,
   iconDistanceFromPointer: number,
   outerRadius: number,
+  hitRadius = DEFAULT_DOCK_METRICS.ringIcon / 2,
 ): number {
   if (!Number.isFinite(pointerDistanceFromCenter) || pointerDistanceFromCenter <= ringQuietRadius(outerRadius)) {
     return 1;
   }
-  return iconScale(iconDistanceFromPointer);
+  return iconScale(iconDistanceFromPointer, hitRadius);
+}
+
+/**
+ * Returns the unique index of the icon currently under the pointer, or -1 when
+ * the pointer sits in the empty gap between icons.
+ */
+export function findHoveredIconIndex(
+  targets: readonly IconHitTarget[],
+  pointerX: number | null,
+  pointerY: number | null,
+  excludedIndex = -1,
+): number {
+  if (pointerX === null || !Number.isFinite(pointerX)) return -1;
+  let bestIndex = -1;
+  let bestDistance = Infinity;
+  for (let i = 0; i < targets.length; i += 1) {
+    if (i === excludedIndex) continue;
+    const target = targets[i];
+    if (!Number.isFinite(target.hitRadius) || target.hitRadius <= 0) continue;
+    const distance = pointerY === null || !Number.isFinite(pointerY)
+      ? Math.abs(pointerX - target.x)
+      : Math.hypot(pointerX - target.x, pointerY - target.y);
+    if (distance <= target.hitRadius && distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
 }
 
 /** Index where a dragged icon should be inserted among the other icon centers. */

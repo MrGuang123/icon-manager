@@ -11,9 +11,9 @@ use crate::catalog::{LEGACY_SELF_BUNDLE_ID, SELF_BUNDLE_ID};
 use crate::error::{AppError, ErrorCode};
 use crate::icon::{decode_icon_bytes, decode_png_bytes, preview_png_bytes};
 use crate::model::{
-    DockDisplayMode, DockRingStyle, IconConfig, IconEntry, MAX_SNIPPET_CONTENT_CHARS,
-    MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TITLE_CHARS, SnippetEntry, empty_config, new_id,
-    parse_config, validate_config,
+    DockDisplayMode, DockRingStyle, IconConfig, IconEntry, KeyOrbitTheme,
+    MAX_SNIPPET_CONTENT_CHARS, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TITLE_CHARS, SnippetEntry,
+    empty_config, new_id, parse_config, validate_config,
 };
 use crate::selection::inspect_icon_path;
 use crate::thumbnail::THUMBNAIL_SIZE;
@@ -68,6 +68,15 @@ impl IconStore {
         let mut config = self.load()?;
         if config.dock_ring_style != style {
             config.dock_ring_style = style;
+            self.save(&config)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_key_orbit_theme(&self, theme: KeyOrbitTheme) -> Result<(), AppError> {
+        let mut config = self.load()?;
+        if config.key_orbit_theme != theme {
+            config.key_orbit_theme = theme;
             self.save(&config)?;
         }
         Ok(())
@@ -614,6 +623,7 @@ mod tests {
             dock_position: None,
             dock_display_mode: crate::model::DockDisplayMode::default(),
             dock_ring_style: crate::model::DockRingStyle::default(),
+            key_orbit_theme: KeyOrbitTheme::default(),
             fullscreen_overlay: true,
             snippets: Vec::new(),
             apps: vec![AppEntry {
@@ -925,6 +935,43 @@ mod tests {
         assert_eq!(store.load().unwrap_err().code, ErrorCode::ConfigInvalid);
         assert_eq!(
             store.set_dock_ring_style(DockRingStyle::Classic).unwrap_err().code,
+            ErrorCode::ConfigInvalid
+        );
+        assert_eq!(fs::read(store.config_path()).unwrap(), invalid);
+    }
+
+    #[test]
+    fn key_orbit_theme_persists_with_existing_data_and_rejects_unknown_value_without_overwriting() {
+        let root = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let source = write_png(&root.0.join("orbit-theme.png"));
+        let mut config = config_with(store.import_icon(&source, None).unwrap());
+        config.dock_position = Some(crate::model::DockPosition {
+            center_x: 420,
+            bottom_y: 120,
+        });
+        config.dock_display_mode = DockDisplayMode::Ball;
+        store.save(&config).unwrap();
+
+        assert_eq!(store.load().unwrap().key_orbit_theme, KeyOrbitTheme::Gold);
+
+        for theme in [
+            KeyOrbitTheme::Jade,
+            KeyOrbitTheme::Frost,
+            KeyOrbitTheme::Crimson,
+            KeyOrbitTheme::Aurora,
+            KeyOrbitTheme::Gold,
+        ] {
+            store.set_key_orbit_theme(theme).unwrap();
+            config.key_orbit_theme = theme;
+            assert_eq!(IconStore::open(&root.0).unwrap().load().unwrap(), config);
+        }
+
+        let invalid = br#"{"schemaVersion": 1, "keyOrbitTheme": "rainbow", "apps": []}"#;
+        fs::write(store.config_path(), invalid).unwrap();
+        assert_eq!(store.load().unwrap_err().code, ErrorCode::ConfigInvalid);
+        assert_eq!(
+            store.set_key_orbit_theme(KeyOrbitTheme::Jade).unwrap_err().code,
             ErrorCode::ConfigInvalid
         );
         assert_eq!(fs::read(store.config_path()).unwrap(), invalid);

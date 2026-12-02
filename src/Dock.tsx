@@ -30,7 +30,7 @@ import { useDockApps } from "./hooks/useDockApps";
 import { useFocusTimer } from "./hooks/useFocusTimer";
 import { paintScales, useSortDrag } from "./hooks/useSortDrag";
 import { useWindowDrag } from "./hooks/useWindowDrag";
-import type { DockDisplayMode, DockRingStyle } from "./types/models";
+import type { DockDisplayMode, DockRingStyle, KeyOrbitTheme } from "./types/models";
 import { EYE_CARE_REMINDER } from "./utils/focusTimer";
 import "./dock.css";
 
@@ -41,6 +41,12 @@ const BOUNCE_TIMEOUT_MS = 8000;
 const TOAST_VISIBLE_MS = 4500;
 const TOAST_FADE_MS = 300;
 const HOVER_LABEL_MS = 300;
+
+export type KeyOrbitStatus = {
+  enabled: boolean;
+  permissionGranted: boolean;
+  theme: KeyOrbitTheme;
+};
 
 const INITIAL_LAYOUT: DockLayout = {
   view: "dock",
@@ -145,6 +151,12 @@ export function Dock() {
   const [toastFading, setToastFading] = useState(false);
   const [hoveredAppId, setHoveredAppId] = useState<string | null>(null);
   const [focusedRingAppId, setFocusedRingAppId] = useState<string | null>(null);
+  const [keyOrbitStatus, setKeyOrbitStatus] = useState<KeyOrbitStatus>({
+    enabled: false,
+    permissionGranted: false,
+    theme: "gold",
+  });
+  const [keyOrbitNotice, setKeyOrbitNotice] = useState<string | null>(null);
 
   const settingsRef = useRef<DockSettingsHandle>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -156,6 +168,8 @@ export function Dock() {
   focusRef.current = focus;
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
+  const keyOrbitEnabledRef = useRef(keyOrbitStatus.enabled);
+  keyOrbitEnabledRef.current = keyOrbitStatus.enabled;
   const contextMenuOpenRef = useRef(false);
   const ringBlankDownRef = useRef(false);
   const openingRef = useRef(new Set<string>());
@@ -170,6 +184,8 @@ export function Dock() {
   const revealRef = useRef(false);
 
   const showRing = mode === "ball" && ballExpanded;
+  const showRingRef = useRef(showRing);
+  showRingRef.current = showRing;
   const menuOpen = menu !== null;
   const view: DockView = settingsOpen && showRing
     ? "ringSettings"
@@ -184,6 +200,12 @@ export function Dock() {
             : "dock";
 
   const dockApps = useMemo(() => apps.filter((app) => !app.isSelf), [apps]);
+
+  const focusRingActive = focus.state.status !== "idle";
+
+  useEffect(() => {
+    void invoke("set_key_orbit_focus_ring", { active: focusRingActive }).catch(() => {});
+  }, [focusRingActive]);
 
   useEffect(() => {
     pruneIconPreviewCache(dockApps);
@@ -251,6 +273,8 @@ export function Dock() {
     onDismissMenu: dismissMenu,
     onFeedback: setFeedback,
   });
+  const sortIsSortingRef = useRef(sortDrag.isSorting);
+  sortIsSortingRef.current = sortDrag.isSorting;
 
   const collapseRing = useCallback(() => {
     if (!showRing || ringMotion === "out") return;
@@ -318,8 +342,9 @@ export function Dock() {
         parallaxRef.current.style.setProperty("--star-px", "0px");
         parallaxRef.current.style.setProperty("--star-py", "0px");
       }
-      if (!sortDrag.isSorting() && listRef.current) {
-        paintScales(listRef.current, null, null, null);
+      if (!sortDrag.isSorting()) {
+        if (listRef.current) paintScales(listRef.current, null, null, null);
+        if (ringRef.current) paintScales(ringRef.current, null, null, null);
       }
       if (
         showRing
@@ -341,6 +366,19 @@ export function Dock() {
     };
   }, [collapseRing, menuOpen, settingsOpen, showRing, sortDrag.isSorting, windowDrag.movingRef]);
 
+  const refreshKeyOrbitStatus = useCallback(async () => {
+    try {
+      const status = await invoke<KeyOrbitStatus>("get_key_orbit_status");
+      setKeyOrbitStatus(status);
+      if (status.permissionGranted) {
+        setKeyOrbitNotice(null);
+      }
+      return status;
+    } catch {
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     void invoke<DockDisplayMode>("get_dock_display_mode").then(
@@ -360,6 +398,23 @@ export function Dock() {
       (saved) => { if (active) dispatch({ type: "setFullscreenOverlay", enabled: saved }); },
       () => {},
     );
+    void refreshKeyOrbitStatus();
+    const refreshOnFocus = () => {
+      if (active) void refreshKeyOrbitStatus();
+    };
+    const refreshOnVisible = () => {
+      if (active && !document.hidden) void refreshKeyOrbitStatus();
+    };
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnVisible);
+    const keyOrbitSubscription = listen<KeyOrbitStatus>("key-orbit-status-changed", ({ payload }) => {
+      if (!active) return;
+      setKeyOrbitStatus(payload);
+      if (payload.permissionGranted) {
+        setKeyOrbitNotice(null);
+      }
+    });
+    void keyOrbitSubscription.catch(() => {});
     const subscription = listen<DockLayout>("dock-layout-changed", ({ payload }) => {
       if (!active) return;
       setLayout((current) => {
@@ -392,6 +447,45 @@ export function Dock() {
         case "focus:ack":
           focusRef.current.acknowledge();
           break;
+        case "key-orbit:toggle": {
+          const target = !keyOrbitEnabledRef.current;
+          setFeedback(null);
+          setKeyOrbitNotice(null);
+          void invoke<KeyOrbitStatus>("set_key_orbit_enabled", { enabled: target }).then(
+            (status) => {
+              if (!active) return;
+              setKeyOrbitStatus(status);
+              setKeyOrbitNotice(null);
+            },
+            (error) => {
+              if (!active) return;
+              void refreshKeyOrbitStatus();
+              setFeedback(null);
+              setKeyOrbitNotice(catalogError(error).message);
+              if (settingsOpenRef.current && settingsRef.current) {
+                settingsRef.current.selectTab("general");
+              } else {
+                setRequestedTab("general");
+                dispatch({ type: "setSettingsOpen", open: true });
+              }
+            },
+          );
+          break;
+        }
+        case "ring:collapse-for-key": {
+          if (
+            showRingRef.current
+            && !settingsOpenRef.current
+            && dialogHoldRef.current === 0
+            && !sortIsSortingRef.current()
+          ) {
+            setFocusedRingAppId(null);
+            setMenu(null);
+            window.clearTimeout(ringMotionTimerRef.current);
+            dispatch({ type: "collapseBallNow" });
+          }
+          break;
+        }
         case "tab:tools":
         case "tab:icons":
         case "tab:general": {
@@ -414,10 +508,13 @@ export function Dock() {
     void actionSubscription.catch(() => {});
     return () => {
       active = false;
+      window.removeEventListener("focus", refreshOnFocus);
+      document.removeEventListener("visibilitychange", refreshOnVisible);
+      void keyOrbitSubscription.then((unlisten) => unlisten()).catch(() => {});
       void subscription.then((unlisten) => unlisten()).catch(() => {});
       void actionSubscription.then((unlisten) => unlisten()).catch(() => {});
     };
-  }, []);
+  }, [refreshKeyOrbitStatus]);
 
   useEffect(() => {
     if (mode === null || windowDrag.windowMoving) return;
@@ -765,6 +862,9 @@ export function Dock() {
           onPointerLeave={() => {
             clearHoverLabel();
             updateParallax(null, null);
+            if (!sortDrag.isSorting() && ringRef.current) {
+              paintScales(ringRef.current, null, null, null);
+            }
           }}
           onPointerMove={(event) => {
             sortDrag.moveSort(event);
@@ -1047,7 +1147,13 @@ export function Dock() {
           reload={reload}
           initialTab={requestedTab}
           focus={focus}
-          keyOrbitAvailable={mode === "ball" && !showRing}
+          keyOrbitEnabled={keyOrbitStatus.enabled}
+          keyOrbitPermissionGranted={keyOrbitStatus.permissionGranted}
+          keyOrbitTheme={keyOrbitStatus.theme}
+          keyOrbitNotice={keyOrbitNotice}
+          onClearKeyOrbitNotice={() => setKeyOrbitNotice(null)}
+          onRefreshKeyOrbitStatus={refreshKeyOrbitStatus}
+          onKeyOrbitStatusChanged={setKeyOrbitStatus}
           mode={mode}
           onModeChanged={(next) => dispatch({ type: "setMode", mode: next })}
           ringStyle={ringStyle}

@@ -21,6 +21,8 @@ export type DockDisplayMode = "dock" | "ball";
 
 export type DockRingStyle = "classic" | "starfield" | "astrolabe";
 
+export type KeyOrbitTheme = "gold" | "jade" | "frost" | "crimson" | "aurora";
+
 export type EditorMode = "create" | "edit";
 
 export type SnippetEntry = {

@@ -16,31 +16,62 @@ html.key-orbit-surface,
   user-select: none;
   -webkit-user-select: none;
   pointer-events: none;
-}
-
-.key-orbit-mist-layers,
-.key-orbit-mist-layer,
-.key-orbit-lights {
-  position: absolute;
-  inset: 0;
-}
-
-.key-orbit-mist-layers {
-  z-index: 0;
-}
-
-.key-orbit-mist-layer.is-rear {
   --ball-mask: radial-gradient(
     circle at var(--orbit-center-x) var(--orbit-center-y),
     transparent calc(var(--orbit-ball-radius) - 1px),
-    #000 calc(var(--orbit-ball-radius) + 1px)
+    #000 calc(var(--orbit-ball-radius) + 1.5px)
   );
-  -webkit-mask-image: var(--ball-mask);
-  mask-image: var(--ball-mask);
-  opacity: 0.78;
 }
 
-.key-orbit-mist {
+.key-orbit-mist-layer,
+.key-orbit-trails-layer,
+.key-orbit-glyphs,
+.key-orbit-lights {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.key-orbit-mist-layer.is-rear,
+.key-orbit-trails-layer.is-rear,
+.key-orbit-glyphs.is-rear {
+  -webkit-mask-image: var(--ball-mask);
+  mask-image: var(--ball-mask);
+}
+
+.key-orbit-mist-layer.is-rear {
+  z-index: 0;
+}
+
+.key-orbit-trails-layer.is-rear {
+  z-index: 1;
+}
+
+.key-orbit-glyphs.is-rear {
+  z-index: 2;
+}
+
+.key-orbit-mist-layer.is-front {
+  z-index: 3;
+}
+
+.key-orbit-lights {
+  display: block;
+  z-index: 4;
+  width: 100%;
+  height: 100%;
+}
+
+.key-orbit-trails-layer.is-front {
+  z-index: 5;
+}
+
+.key-orbit-glyphs.is-front {
+  z-index: 6;
+}
+
+.key-orbit-mist,
+.key-orbit-trails {
   display: block;
   width: 100%;
   height: 100%;
@@ -59,21 +90,22 @@ html.key-orbit-surface,
   filter: blur(0.3px);
 }
 
-.key-orbit-lights {
-  display: block;
-  z-index: 1;
-  width: 100%;
-  height: 100%;
+.key-orbit-trail-glow {
+  stroke-width: 4.2;
+}
+
+.key-orbit-trail-core {
+  stroke-width: 1.35;
 }
 
 .key-orbit-wake {
-  --orbit-wake-line: rgba(249, 230, 193, 0.81);
-  --orbit-wake-halo: rgba(205, 163, 105, 0.42);
+  --orbit-wake-line: var(--orbit-theme-wake-line, rgba(249, 230, 193, 0.81));
+  --orbit-wake-halo: var(--orbit-theme-wake-halo, rgba(205, 163, 105, 0.42));
 }
 
 .key-orbit-wake.is-modifier {
-  --orbit-wake-line: rgba(224, 214, 255, 0.85);
-  --orbit-wake-halo: rgba(155, 141, 213, 0.46);
+  --orbit-wake-line: var(--orbit-theme-mod-wake-line, rgba(224, 214, 255, 0.85));
+  --orbit-wake-halo: var(--orbit-theme-mod-wake-halo, rgba(155, 141, 213, 0.46));
 }
 
 .key-orbit-wake path {
@@ -97,37 +129,34 @@ html.key-orbit-surface,
   100% { opacity: 0; stroke-dashoffset: -23; }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .key-orbit-wake path {
-    stroke-dashoffset: 0;
-    animation-name: key-orbit-wake-static;
-  }
-}
-
-@keyframes key-orbit-wake-static {
-  0%, 100% { opacity: 0; }
-  22% { opacity: 0.7; }
-}
-
 .key-orbit-glyph {
   position: absolute;
   top: 0;
   left: 0;
-  font: 600 20px/1.14 "SF Mono", Menlo, ui-monospace, monospace;
+  font: 600 24px/1.12 "SF Mono", Menlo, ui-monospace, monospace;
   white-space: nowrap;
-  filter: blur(var(--orbit-glyph-blur, 0))
-    drop-shadow(0 0.8px 1px rgba(19, 14, 20, 0.88))
-    drop-shadow(0 0 3px var(--orbit-glyph-halo, transparent));
+  will-change: transform, opacity;
+  filter:
+    drop-shadow(0 1px 1.6px rgba(12, 9, 16, 0.92))
+    drop-shadow(0 0 5px var(--orbit-glyph-halo, rgba(12, 9, 16, 0.48)));
+}
+
+.key-orbit-glyph.is-departing {
+  filter:
+    blur(var(--orbit-glyph-blur, 0px))
+    drop-shadow(0 1px 1.6px rgba(12, 9, 16, 0.92))
+    drop-shadow(0 0 5px var(--orbit-glyph-halo, rgba(12, 9, 16, 0.48)));
 }
 
 .key-orbit-glyph-ink {
   display: block;
+  padding: 2px 3px;
   color: var(--orbit-glyph-ink);
 }
 
-.key-orbit-glyph.is-modifier {
-  font-size: 16px;
-  line-height: 1.16;
+.key-orbit-glyph.is-special {
+  font-size: 32px;
+  line-height: 1.08;
 }
 
 .key-orbit-glyph.is-modifier::before {
@@ -135,26 +164,94 @@ html.key-orbit-surface,
   top: 50%;
   left: 50%;
   box-sizing: border-box;
-  width: 16px;
-  height: 16px;
-  border: 0.75px solid transparent;
-  border-top-color: var(--orbit-glyph-highlight);
-  border-bottom-color: var(--orbit-glyph-base);
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--orbit-mod-ring-border, rgba(212, 202, 250, 0.56));
   border-radius: 50%;
-  opacity: 0.65;
-  transform: translate(-50%, -50%) rotate(-27deg);
+  box-shadow:
+    inset 0 0 6px var(--orbit-mod-ring-inset, rgba(216, 208, 255, 0.22)),
+    0 0 6px var(--orbit-mod-ring-glow, rgba(132, 118, 204, 0.34));
+  transform: translate(-50%, -50%);
   content: "";
+}
+
+.key-orbit-glyph.is-modifier.is-entering::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  box-sizing: border-box;
+  width: 36px;
+  height: 36px;
+  border: 1.4px solid transparent;
+  border-top-color: var(--orbit-mod-sweep-head, rgba(252, 250, 255, 0.96));
+  border-right-color: var(--orbit-mod-sweep-tail, rgba(216, 204, 255, 0.54));
+  border-radius: 50%;
+  pointer-events: none;
+  animation: key-orbit-ring-sweep 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  content: "";
+}
+
+@keyframes key-orbit-ring-sweep {
+  0% {
+    opacity: 0.95;
+    transform: translate(-50%, -50%) rotate(-40deg);
+  }
+  70% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) rotate(320deg);
+  }
 }
 
 @supports (-webkit-background-clip: text) {
   .key-orbit-glyph-ink {
     background-image: linear-gradient(
-      166deg,
-      var(--orbit-glyph-highlight) 16%,
-      var(--orbit-glyph-ink) 49%,
-      var(--orbit-glyph-base) 94%
+      112deg,
+      var(--orbit-glyph-highlight) 6%,
+      var(--orbit-glyph-ink) 19%,
+      var(--orbit-glyph-base) 36%,
+      var(--orbit-glyph-ink) 43%,
+      var(--orbit-glyph-glint, #fffdf4) 50%,
+      var(--orbit-glyph-highlight) 57%,
+      var(--orbit-glyph-highlight) 66%,
+      var(--orbit-glyph-ink) 81%,
+      var(--orbit-glyph-base) 96%
     );
+    background-size: 260% 100%;
+    background-position: 0% 50%;
     -webkit-background-clip: text;
     -webkit-text-fill-color: transparent;
   }
+
+  .key-orbit-glyph.is-entering .key-orbit-glyph-ink {
+    animation: key-orbit-glyph-shimmer 300ms ease-out forwards;
+  }
+}
+
+@keyframes key-orbit-glyph-shimmer {
+  0% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .key-orbit-wake path {
+    stroke-dashoffset: 0;
+    animation-name: key-orbit-wake-static;
+  }
+
+  .key-orbit-glyph.is-entering .key-orbit-glyph-ink {
+    animation: none;
+    background-position: 0% 50%;
+  }
+
+  .key-orbit-glyph.is-modifier.is-entering::after {
+    display: none;
+  }
+}
+
+@keyframes key-orbit-wake-static {
+  0%, 100% { opacity: 0; }
+  22% { opacity: 0.7; }
 }

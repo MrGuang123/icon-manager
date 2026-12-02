@@ -261,6 +261,10 @@ fn current_layout(window: &WebviewWindow) -> Option<DockLayout> {
         .clone()
 }
 
+pub fn current_view(window: &WebviewWindow) -> Option<DockView> {
+    current_layout(window).map(|layout| layout.view)
+}
+
 fn with_window<T>(
     window: &WebviewWindow,
     mtm: MainThreadMarker,
@@ -377,10 +381,35 @@ fn layout(
     })?
 }
 
+pub struct KeyOrbitAnchor {
+    pub center: NSPoint,
+    pub screen: NSRect,
+    pub level: isize,
+    pub fullscreen_overlay: bool,
+}
+
+fn select_orbit_screen(
+    screens: &[(NSRect, NSRect)],
+    ball: NSRect,
+    center: NSPoint,
+) -> Option<NSRect> {
+    screens
+        .iter()
+        .find(|(visible, _)| contains(*visible, center))
+        .or_else(|| {
+            screens
+                .iter()
+                .find(|(visible, _)| intersects(*visible, ball))
+        })
+        .or_else(|| screens.iter().find(|(_, full)| contains(*full, center)))
+        .or_else(|| screens.iter().find(|(_, full)| intersects(*full, ball)))
+        .map(|(_, full)| *full)
+}
+
 pub fn key_orbit_anchor(
     window: &WebviewWindow,
     mtm: MainThreadMarker,
-) -> Result<Option<(NSPoint, NSRect, isize)>, AppError> {
+) -> Result<Option<KeyOrbitAnchor>, AppError> {
     with_window(window, mtm, |native, mtm| {
         let layout = current_layout(window)?;
         if !matches!(layout.view, DockView::Ball | DockView::BallSettings) {
@@ -392,11 +421,20 @@ pub fn key_orbit_anchor(
             ball.origin.y + ball.size.height / 2.0,
         );
         let screens = NSScreen::screens(mtm);
-        let screen = screens
+        let frames: Vec<_> = screens
             .iter()
-            .map(|screen| screen.visibleFrame())
-            .find(|frame| contains(*frame, center))?;
-        Some((center, screen, native.level()))
+            .map(|screen| (screen.visibleFrame(), screen.frame()))
+            .collect();
+        let screen = select_orbit_screen(&frames, ball, center)?;
+        let fullscreen_overlay = native
+            .styleMask()
+            .contains(NSWindowStyleMask::NonactivatingPanel);
+        Some(KeyOrbitAnchor {
+            center,
+            screen,
+            level: native.level(),
+            fullscreen_overlay,
+        })
     })
 }
 
@@ -467,6 +505,7 @@ pub fn set_fullscreen_overlay(window: WebviewWindow, enabled: bool) -> Result<()
             }
             native.orderFrontRegardless();
         })?;
+        let _ = crate::key_orbit_window::sync_fullscreen_from_dock(&window_for_main, mtm, enabled);
         Ok(())
     });
     if let Err(error) = applied {
@@ -521,7 +560,10 @@ fn sanitize_remaining_label(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn build_context_menu_spec(ctx: &FocusMenuContext) -> Vec<ContextMenuEntry> {
+fn build_context_menu_spec(
+    ctx: &FocusMenuContext,
+    key_orbit_enabled: bool,
+) -> Vec<ContextMenuEntry> {
     let mut entries = Vec::new();
     let label = sanitize_remaining_label(ctx.remaining_label.as_deref());
     match ctx.status {
@@ -599,6 +641,16 @@ fn build_context_menu_spec(ctx: &FocusMenuContext) -> Vec<ContextMenuEntry> {
     }
     entries.push(ContextMenuEntry::Separator);
     entries.push(ContextMenuEntry::Item {
+        id: "dock:key-orbit:toggle",
+        label: if key_orbit_enabled {
+            "关闭显示按键".to_string()
+        } else {
+            "开启显示按键".to_string()
+        },
+        enabled: true,
+    });
+    entries.push(ContextMenuEntry::Separator);
+    entries.push(ContextMenuEntry::Item {
         id: "dock:tab:tools",
         label: "效率工具".to_string(),
         enabled: true,
@@ -624,6 +676,7 @@ fn build_context_menu_spec(ctx: &FocusMenuContext) -> Vec<ContextMenuEntry> {
 
 pub fn handle_context_menu_event(app: &AppHandle, menu_id: &str) {
     if menu_id == "dock:quit" {
+        crate::key_orbit_window::shutdown(app);
         app.exit(0);
         return;
     }
@@ -634,6 +687,7 @@ pub fn handle_context_menu_event(app: &AppHandle, menu_id: &str) {
         "dock:focus:toggle" => "focus:toggle",
         "dock:focus:stop" => "focus:stop",
         "dock:focus:ack" => "focus:ack",
+        "dock:key-orbit:toggle" => "key-orbit:toggle",
         "dock:tab:tools" => "tab:tools",
         "dock:tab:icons" => "tab:icons",
         "dock:tab:general" => "tab:general",
@@ -648,7 +702,8 @@ pub async fn show_dock_context_menu(
     focus: FocusMenuContext,
 ) -> Result<(), AppError> {
     ensure_dock(&window)?;
-    let entries = build_context_menu_spec(&focus);
+    let key_orbit_enabled = crate::key_orbit_window::is_enabled(window.app_handle());
+    let entries = build_context_menu_spec(&focus, key_orbit_enabled);
     async_runtime::spawn_blocking(move || -> Result<(), AppError> {
         let mut builder = MenuBuilder::new(window.app_handle());
         for entry in entries {
@@ -673,6 +728,7 @@ pub async fn show_dock_context_menu(
 #[tauri::command]
 pub fn quit_app(window: WebviewWindow) -> Result<(), AppError> {
     ensure_dock(&window)?;
+    crate::key_orbit_window::shutdown(window.app_handle());
     window.app_handle().exit(0);
     Ok(())
 }
@@ -1157,13 +1213,20 @@ mod tests {
         assert_eq!(sanitize_remaining_label(Some("bad\nvalue")), None);
         assert_eq!(sanitize_remaining_label(Some("1234567890123")), None);
 
-        let idle = build_context_menu_spec(&FocusMenuContext {
-            status: FocusMenuStatus::Idle,
-            remaining_label: None,
-        });
+        let idle = build_context_menu_spec(
+            &FocusMenuContext {
+                status: FocusMenuStatus::Idle,
+                remaining_label: None,
+            },
+            false,
+        );
         assert!(idle.iter().any(|entry| matches!(
             entry,
             ContextMenuEntry::Item { id: "dock:focus:start:25", enabled: true, .. }
+        )));
+        assert!(idle.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:key-orbit:toggle", label, enabled: true } if label == "开启显示按键"
         )));
         assert!(idle.iter().any(|entry| matches!(
             entry,
@@ -1174,10 +1237,17 @@ mod tests {
             ContextMenuEntry::Item { id: "dock:quit", enabled: true, .. }
         )));
 
-        let running = build_context_menu_spec(&FocusMenuContext {
-            status: FocusMenuStatus::Running,
-            remaining_label: Some("18:42".to_string()),
-        });
+        let running = build_context_menu_spec(
+            &FocusMenuContext {
+                status: FocusMenuStatus::Running,
+                remaining_label: Some("18:42".to_string()),
+            },
+            true,
+        );
+        assert!(running.iter().any(|entry| matches!(
+            entry,
+            ContextMenuEntry::Item { id: "dock:key-orbit:toggle", label, enabled: true } if label == "关闭显示按键"
+        )));
         assert!(running.iter().any(|entry| matches!(
             entry,
             ContextMenuEntry::Item { id: "dock:focus:status", label, enabled: false } if label == "专注中 · 18:42"
@@ -1187,10 +1257,13 @@ mod tests {
             ContextMenuEntry::Item { id: "dock:focus:toggle", label, enabled: true } if label == "暂停专注"
         )));
 
-        let paused = build_context_menu_spec(&FocusMenuContext {
-            status: FocusMenuStatus::Paused,
-            remaining_label: Some("bad!".to_string()),
-        });
+        let paused = build_context_menu_spec(
+            &FocusMenuContext {
+                status: FocusMenuStatus::Paused,
+                remaining_label: Some("bad!".to_string()),
+            },
+            false,
+        );
         assert!(paused.iter().any(|entry| matches!(
             entry,
             ContextMenuEntry::Item { id: "dock:focus:status", label, enabled: false } if label == "专注已暂停"
@@ -1200,10 +1273,13 @@ mod tests {
             ContextMenuEntry::Item { id: "dock:focus:toggle", label, enabled: true } if label == "继续专注"
         )));
 
-        let completed = build_context_menu_spec(&FocusMenuContext {
-            status: FocusMenuStatus::Completed,
-            remaining_label: None,
-        });
+        let completed = build_context_menu_spec(
+            &FocusMenuContext {
+                status: FocusMenuStatus::Completed,
+                remaining_label: None,
+            },
+            false,
+        );
         assert!(completed.iter().any(|entry| matches!(
             entry,
             ContextMenuEntry::Item { id: "dock:focus:ack", enabled: true, .. }
@@ -1222,5 +1298,49 @@ mod tests {
             false,
         );
         assert!(!normal_mask.contains(NSWindowStyleMask::NonactivatingPanel));
+    }
+
+    #[test]
+    fn select_orbit_screen_falls_back_near_dock_and_keeps_active_display() {
+        let primary_full = screen(0.0, 0.0, 1440.0, 900.0);
+        let primary_visible = screen(0.0, 72.0, 1440.0, 795.0);
+        let secondary_full = screen(-1280.0, 0.0, 1280.0, 800.0);
+        let secondary_visible = screen(-1280.0, 0.0, 1280.0, 775.0);
+        let screens = [
+            (primary_visible, primary_full),
+            (secondary_visible, secondary_full),
+        ];
+
+        // Normal point inside primary visibleFrame returns primary full frame.
+        let center_normal = NSPoint::new(720.0, 450.0);
+        let ball_normal = screen(668.0, 398.0, 104.0, 104.0);
+        assert_eq!(
+            select_orbit_screen(&screens, ball_normal, center_normal),
+            Some(primary_full)
+        );
+
+        // Near bottom system Dock: center falls outside visibleFrame but inside full frame.
+        let center_near_dock = NSPoint::new(720.0, 56.0);
+        let ball_near_dock = screen(668.0, 4.0, 104.0, 104.0);
+        assert_eq!(
+            select_orbit_screen(&screens, ball_near_dock, center_near_dock),
+            Some(primary_full)
+        );
+
+        // Near top menu bar on secondary screen: center is above visibleFrame, inside full frame.
+        let center_top_secondary = NSPoint::new(-640.0, 790.0);
+        let ball_top_secondary = screen(-692.0, 738.0, 104.0, 104.0);
+        assert_eq!(
+            select_orbit_screen(&screens, ball_top_secondary, center_top_secondary),
+            Some(secondary_full)
+        );
+
+        // Ball anchored strictly inside secondary screen does not leak to primary.
+        let center_secondary = NSPoint::new(-60.0, 400.0);
+        let ball_secondary = screen(-112.0, 348.0, 104.0, 104.0);
+        assert_eq!(
+            select_orbit_screen(&screens, ball_secondary, center_secondary),
+            Some(secondary_full)
+        );
     }
 }

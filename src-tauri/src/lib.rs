@@ -4,6 +4,7 @@ mod dock_apps;
 mod dock_window;
 mod error;
 mod icon;
+mod key_orbit_input;
 mod key_orbit_window;
 mod model;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub fn run() {
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             catalog::initialize_on_startup(app.handle());
+            key_orbit_window::initialize_from_store(app.handle());
             let fullscreen_overlay = dock_window::initial_fullscreen_overlay(app.handle());
             #[cfg(target_os = "macos")]
             app.set_activation_policy(if fullscreen_overlay {
@@ -72,9 +74,13 @@ pub fn run() {
             updater::open_release_page,
             dock_window::begin_dock_drag,
             dock_window::finish_dock_drag,
+            key_orbit_window::get_key_orbit_status,
             key_orbit_window::set_key_orbit_enabled,
-            key_orbit_window::push_key_orbit_glyph,
+            key_orbit_window::set_key_orbit_theme,
+            key_orbit_window::set_key_orbit_focus_ring,
+            key_orbit_window::open_input_monitoring_settings,
             key_orbit_window::key_orbit_ready,
+            key_orbit_window::hide_key_orbit_if_idle,
             dock_apps::dock_running_apps,
             dock_apps::launch_dock_app,
             dock_apps::quit_dock_app,

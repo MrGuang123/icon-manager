@@ -1,6 +1,6 @@
 [package]
 name = "icon-manager"
-version = "1.0.0"
+version = "1.1.0"
 description = "Lightweight macOS application icon manager"
 authors = ["ytg"]
 license = "MIT"

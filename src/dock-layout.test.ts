@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import {
+  findHoveredIconIndex,
   iconScale,
   insertionIndex,
+  MAGNIFY_EDGE,
   MAGNIFY_MAX,
+  MAGNIFY_RANGE,
   placeOnRing,
   ringBloomOffsets,
   ringQuietRadius,
@@ -13,10 +16,29 @@ import {
 } from "./dock-layout.ts";
 
 assert.equal(iconScale(0), MAGNIFY_MAX);
-assert.ok(iconScale(12) > iconScale(70));
-assert.ok(iconScale(70) > 1);
+assert.equal(iconScale(MAGNIFY_RANGE), MAGNIFY_EDGE);
+assert.ok(iconScale(8) > iconScale(24));
+assert.ok(iconScale(24) > MAGNIFY_EDGE);
+assert.equal(iconScale(MAGNIFY_RANGE + 0.5), 1);
 assert.equal(iconScale(MAGNIFY_MAX * 1000), 1);
 assert.equal(iconScale(Number.NaN), 1);
+
+// Gap between icons returns -1, and hitting an icon picks only that single target.
+const ringTargets = [
+  { x: 100, y: 100, hitRadius: 32 },
+  { x: 184, y: 100, hitRadius: 32 },
+];
+assert.equal(findHoveredIconIndex(ringTargets, 142, 100), -1);
+assert.equal(findHoveredIconIndex(ringTargets, 72, 72), -1); // corner outside 32px circle
+assert.equal(findHoveredIconIndex(ringTargets, 118, 100), 0);
+assert.equal(findHoveredIconIndex(ringTargets, 118, 100, 0), -1); // excluded dragged icon
+
+const barTargets = [
+  { x: 30, y: 60, hitRadius: 23 },
+  { x: 94, y: 60, hitRadius: 23 },
+];
+assert.equal(findHoveredIconIndex(barTargets, 62, null), -1);
+assert.equal(findHoveredIconIndex(barTargets, 94, null), 1);
 assert.equal(insertionIndex([20, 60, 100], 59), 1);
 assert.equal(insertionIndex([20, 60, 100], 4), 0);
 assert.equal(insertionIndex([20, 60, 100], 140), 3);
@@ -36,11 +58,12 @@ assert.deepEqual(again, placeOnRing(ids, "c", ringSlotIndex(ids.length, center, 
 
 assert.ok(ringQuietRadius(100) > 44);
 assert.ok(ringQuietRadius(100) < 80);
-assert.equal(scaleAroundRing(0, 90, 100), 1);
-assert.equal(scaleAroundRing(30, 70, 100), 1);
+assert.equal(scaleAroundRing(0, 10, 100), 1);
+assert.equal(scaleAroundRing(30, 10, 100), 1);
 assert.equal(scaleAroundRing(100, 0, 100), MAGNIFY_MAX);
-assert.ok(scaleAroundRing(100, 40, 100) > 1);
-assert.ok(scaleAroundRing(100, 40, 100) < MAGNIFY_MAX);
+assert.ok(scaleAroundRing(100, 16, 100) > MAGNIFY_EDGE);
+assert.ok(scaleAroundRing(100, 16, 100) < MAGNIFY_MAX);
+assert.equal(scaleAroundRing(100, 40, 100), 1);
 
 // Two concentric rings: 12 outer slots (r=180) + 6 inner slots (r=100)
 const makeRingSlots = (outerCount: number, outerR: number, innerCount: number, innerR: number): RingSlot[] => {

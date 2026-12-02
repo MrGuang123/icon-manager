@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { useEffect, useId, useImperativeHandle, useRef, useState, type CSSProperties, type Ref } from "react";
 import { DeveloperTools } from "./DeveloperTools";
 import { IconSettings, type IconSettingsHandle } from "./IconSettings";
@@ -8,7 +9,8 @@ import { FeedbackBanner } from "./components/FeedbackBanner";
 import { XIcon } from "./components/Icons";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import type { FocusTimerController } from "./hooks/useFocusTimer";
-import type { AppEntry, DockDisplayMode, DockRingStyle } from "./types/models";
+import { KEY_ORBIT_THEMES } from "./key-orbit-themes";
+import type { AppEntry, DockDisplayMode, DockRingStyle, KeyOrbitTheme } from "./types/models";
 import { formatByteProgress } from "./utils/updaterState";
 
 export type SettingsTab = "icons" | "tools" | "general";
@@ -21,6 +23,12 @@ export type DockSettingsHandle = {
   selectTab: (tab: SettingsTab) => void;
 };
 
+type KeyOrbitStatusPayload = {
+  enabled: boolean;
+  permissionGranted: boolean;
+  theme: KeyOrbitTheme;
+};
+
 type DockSettingsProps = {
   ref?: Ref<DockSettingsHandle>;
   style: CSSProperties;
@@ -30,7 +38,13 @@ type DockSettingsProps = {
   reload: () => Promise<void>;
   initialTab?: SettingsTab;
   focus: FocusTimerController;
-  keyOrbitAvailable: boolean;
+  keyOrbitEnabled: boolean;
+  keyOrbitPermissionGranted: boolean;
+  keyOrbitTheme: KeyOrbitTheme;
+  keyOrbitNotice: string | null;
+  onClearKeyOrbitNotice: () => void;
+  onRefreshKeyOrbitStatus: () => Promise<KeyOrbitStatusPayload | null>;
+  onKeyOrbitStatusChanged: (status: KeyOrbitStatusPayload) => void;
   mode: DockDisplayMode;
   onModeChanged: (mode: DockDisplayMode) => void;
   ringStyle: DockRingStyle;
@@ -67,7 +81,13 @@ export function DockSettings({
   reload,
   initialTab = "icons",
   focus,
-  keyOrbitAvailable,
+  keyOrbitEnabled,
+  keyOrbitPermissionGranted,
+  keyOrbitTheme,
+  keyOrbitNotice,
+  onClearKeyOrbitNotice,
+  onRefreshKeyOrbitStatus,
+  onKeyOrbitStatusChanged,
   mode,
   onModeChanged,
   ringStyle,
@@ -86,6 +106,11 @@ export function DockSettings({
   const [ringStyleError, setRingStyleError] = useState<string | null>(null);
   const [savingFullscreenOverlay, setSavingFullscreenOverlay] = useState(false);
   const [fullscreenOverlayError, setFullscreenOverlayError] = useState<string | null>(null);
+  const [savingKeyOrbit, setSavingKeyOrbit] = useState(false);
+  const [savingKeyOrbitTheme, setSavingKeyOrbitTheme] = useState(false);
+  const [checkingKeyOrbitPermission, setCheckingKeyOrbitPermission] = useState(false);
+  const [restartingForPermission, setRestartingForPermission] = useState(false);
+  const [keyOrbitError, setKeyOrbitError] = useState<string | null>(null);
   const updater = useAppUpdater();
   const management = useRef<IconSettingsHandle>(null);
   const iconsTab = useRef<HTMLButtonElement>(null);
@@ -96,6 +121,12 @@ export function DockSettings({
     const target = tab === "icons" ? iconsTab : tab === "tools" ? toolsTab : generalTab;
     target.current?.focus();
   }, [tab]);
+
+  useEffect(() => {
+    if (tab === "general") {
+      void onRefreshKeyOrbitStatus();
+    }
+  }, [tab, onRefreshKeyOrbitStatus]);
 
   function go(destination: Destination) {
     setPending(null);
@@ -113,6 +144,9 @@ export function DockSettings({
       || savingMode
       || savingRingStyle
       || savingFullscreenOverlay
+      || savingKeyOrbit
+      || savingKeyOrbitTheme
+      || restartingForPermission
       || updater.phase === "downloading"
       || management.current?.canLeave() === false
     ) {
@@ -181,6 +215,80 @@ export function DockSettings({
     }
   }
 
+  async function changeKeyOrbitEnabled(next: boolean) {
+    if (next === keyOrbitEnabled || savingKeyOrbit) return;
+    setSavingKeyOrbit(true);
+    setKeyOrbitError(null);
+    onClearKeyOrbitNotice();
+    try {
+      const status = await invoke<KeyOrbitStatusPayload>("set_key_orbit_enabled", {
+        enabled: next,
+      });
+      onKeyOrbitStatusChanged(status);
+    } catch (error) {
+      await onRefreshKeyOrbitStatus();
+      setKeyOrbitError(catalogError(error).message);
+    } finally {
+      setSavingKeyOrbit(false);
+    }
+  }
+
+  async function changeKeyOrbitTheme(next: KeyOrbitTheme) {
+    if (next === keyOrbitTheme || savingKeyOrbitTheme) return;
+    setSavingKeyOrbitTheme(true);
+    setKeyOrbitError(null);
+    onClearKeyOrbitNotice();
+    try {
+      const status = await invoke<KeyOrbitStatusPayload>("set_key_orbit_theme", {
+        theme: next,
+      });
+      onKeyOrbitStatusChanged(status);
+    } catch (error) {
+      setKeyOrbitError(catalogError(error).message);
+    } finally {
+      setSavingKeyOrbitTheme(false);
+    }
+  }
+
+  async function openInputMonitoringSettings() {
+    setKeyOrbitError(null);
+    onClearKeyOrbitNotice();
+    try {
+      await invoke("open_input_monitoring_settings");
+    } catch (error) {
+      setKeyOrbitError(catalogError(error).message);
+    }
+  }
+
+  async function recheckKeyOrbitPermission() {
+    if (checkingKeyOrbitPermission) return;
+    setCheckingKeyOrbitPermission(true);
+    setKeyOrbitError(null);
+    onClearKeyOrbitNotice();
+    try {
+      const status = await onRefreshKeyOrbitStatus();
+      if (status && !status.permissionGranted) {
+        setKeyOrbitError(
+          "当前进程仍读取到未授权。如果您刚才在「输入监控」中刚开启或删旧重加了条目，macOS 需要重启本应用才会生效，请点击「重启应用」。",
+        );
+      }
+    } finally {
+      setCheckingKeyOrbitPermission(false);
+    }
+  }
+
+  async function restartForPermission() {
+    if (restartingForPermission) return;
+    setRestartingForPermission(true);
+    setKeyOrbitError(null);
+    try {
+      await relaunch();
+    } catch (error) {
+      setRestartingForPermission(false);
+      setKeyOrbitError(`未能自动重启应用，请右键悬浮球退出后手动重新打开：${catalogError(error).message}`);
+    }
+  }
+
   return (
     <section className="dock-settings-panel" style={style} id="dock-settings-panel" aria-label="设置"
       onKeyDown={(event) => {
@@ -220,7 +328,7 @@ export function DockSettings({
         {tab === "icons" ? (
           <IconSettings ref={management} apps={apps} loading={loading} loadError={loadError} reload={reload} />
         ) : tab === "tools" ? (
-          <DeveloperTools focus={focus} keyOrbitAvailable={keyOrbitAvailable} />
+          <DeveloperTools focus={focus} />
         ) : (
           <div className="dock-general-settings">
             <fieldset className="dock-mode-field" disabled={savingMode}>
@@ -272,6 +380,123 @@ export function DockSettings({
             </fieldset>
             {fullscreenOverlayError && (
               <FeedbackBanner feedback={{ tone: "error", message: fullscreenOverlayError }} />
+            )}
+
+            <fieldset className="dock-mode-field" disabled={savingKeyOrbit || restartingForPermission}>
+              <legend>显示按键</legend>
+              <label className="dock-mode-option dock-mode-toggle">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={keyOrbitEnabled}
+                  onChange={(event) => void changeKeyOrbitEnabled(event.target.checked)}
+                />
+                <span>
+                  <strong>在悬浮球周围实时显示键盘按键</strong>
+                  <span>
+                    仅使用 macOS「输入监控」只读权限（不申请辅助功能），密码框自动静默且不记录日志。悬浮球圆环展开时按键会自动收起圆环。
+                  </span>
+                </span>
+              </label>
+
+              <div className="dock-key-orbit-section-label">按键配色预设</div>
+              <div
+                className="dock-key-orbit-themes"
+                role="radiogroup"
+                aria-label="按键配色预设"
+              >
+                {KEY_ORBIT_THEMES.map((preset) => {
+                  const selected = preset.id === keyOrbitTheme;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={savingKeyOrbitTheme}
+                      className={selected ? "dock-key-orbit-theme-card is-selected" : "dock-key-orbit-theme-card"}
+                      style={{
+                        "--theme-accent": preset.preview.accentColor,
+                        "--theme-glow": preset.preview.glowColor,
+                        "--theme-mod": preset.preview.modColor,
+                        "--theme-ring": preset.preview.ringColor,
+                      } as CSSProperties}
+                      onClick={() => void changeKeyOrbitTheme(preset.id)}
+                    >
+                      <span className="dock-key-orbit-swatch" aria-hidden="true">
+                        <span
+                          className="dock-key-orbit-swatch-text"
+                          style={{ backgroundImage: preset.preview.textGradient }}
+                        >
+                          Aa
+                        </span>
+                        <span className="dock-key-orbit-swatch-mod">⌘</span>
+                      </span>
+                      <span className="dock-key-orbit-theme-meta">
+                        <strong>{preset.name}</strong>
+                        <span>{preset.subtitle}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="dock-key-orbit-meta">
+                <span
+                  className={
+                    keyOrbitPermissionGranted
+                      ? "dock-key-orbit-status is-granted"
+                      : "dock-key-orbit-status is-missing"
+                  }
+                >
+                  输入监控权限：
+                  {keyOrbitPermissionGranted ? "已授权" : "未授权（需重启新版本生效）"}
+                  {mode !== "ball" ? " · 切换到悬浮球模式后显示" : ""}
+                </span>
+                <div className="dock-key-orbit-actions">
+                  <button
+                    type="button"
+                    className="dock-updater-btn"
+                    onClick={() => void openInputMonitoringSettings()}
+                  >
+                    打开输入监控设置
+                  </button>
+                  <button
+                    type="button"
+                    className="dock-updater-btn"
+                    disabled={checkingKeyOrbitPermission}
+                    onClick={() => void recheckKeyOrbitPermission()}
+                  >
+                    {checkingKeyOrbitPermission ? "检测中..." : "重新检测"}
+                  </button>
+                  {!keyOrbitPermissionGranted && (
+                    <button
+                      type="button"
+                      className="dock-updater-btn dock-updater-btn-primary"
+                      disabled={restartingForPermission}
+                      onClick={() => void restartForPermission()}
+                    >
+                      {restartingForPermission ? "正在重启..." : "重启应用"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!keyOrbitPermissionGranted && (
+                <div className="dock-key-orbit-guide">
+                  <p>
+                    如果系统「输入监控」里的开关明明已是开启状态但仍显示未授权，通常是因为<strong>应用重新打包或覆盖升级后签名发生变化</strong>，旧开关实际仍指向旧版本：
+                  </p>
+                  <ol>
+                    <li>点击「打开输入监控设置」，选中 <code>Icon Manager</code> 后点左下角 <strong>「-」移除旧记录</strong>；</li>
+                    <li>点左下角 <strong>「+」重新添加</strong>当前新版本的 <code>Icon Manager.app</code> 并开启开关；</li>
+                    <li>点击上方 <strong>「重启应用」</strong>，即可恢复实时按键显示。</li>
+                  </ol>
+                </div>
+              )}
+            </fieldset>
+            {(keyOrbitError || keyOrbitNotice) && (
+              <FeedbackBanner feedback={{ tone: "error", message: keyOrbitError ?? keyOrbitNotice ?? "" }} />
             )}
 
             <fieldset className="dock-mode-field dock-updater-field">

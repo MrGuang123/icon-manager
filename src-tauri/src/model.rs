@@ -77,6 +77,17 @@ pub enum DockRingStyle {
     Astrolabe,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyOrbitTheme {
+    #[default]
+    Gold,
+    Jade,
+    Frost,
+    Crimson,
+    Aurora,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnippetEntry {
@@ -102,6 +113,8 @@ pub struct IconConfig {
     pub dock_display_mode: DockDisplayMode,
     #[serde(default)]
     pub dock_ring_style: DockRingStyle,
+    #[serde(default)]
+    pub key_orbit_theme: KeyOrbitTheme,
     #[serde(default = "default_fullscreen_overlay")]
     pub fullscreen_overlay: bool,
     #[serde(default)]
@@ -119,6 +132,7 @@ pub fn empty_config() -> IconConfig {
         dock_position: None,
         dock_display_mode: DockDisplayMode::default(),
         dock_ring_style: DockRingStyle::default(),
+        key_orbit_theme: KeyOrbitTheme::default(),
         fullscreen_overlay: true,
         snippets: Vec::new(),
     }
@@ -379,6 +393,7 @@ mod tests {
             dock_position: None,
             dock_display_mode: DockDisplayMode::default(),
             dock_ring_style: DockRingStyle::default(),
+            key_orbit_theme: KeyOrbitTheme::default(),
             fullscreen_overlay: true,
             snippets: Vec::new(),
         }
@@ -481,6 +496,7 @@ mod tests {
             dock_position: None,
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
+            key_orbit_theme: KeyOrbitTheme::default(),
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };
@@ -501,6 +517,7 @@ mod tests {
             dock_position: None,
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
+            key_orbit_theme: KeyOrbitTheme::default(),
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };
@@ -512,6 +529,7 @@ mod tests {
             dock_position: None,
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
+            key_orbit_theme: KeyOrbitTheme::default(),
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };
@@ -525,6 +543,7 @@ mod tests {
             dock_position: None,
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
+            key_orbit_theme: KeyOrbitTheme::default(),
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };

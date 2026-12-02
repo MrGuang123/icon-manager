@@ -20,57 +20,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Verify Frontend & Rust
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 11
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Rust build artifacts
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "src-tauri -> target"
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Frontend typecheck & build
-        run: |
-          pnpm exec tsc --noEmit
-          pnpm build
-
-      - name: Run frontend unit tests
-        run: |
-          node --experimental-strip-types src/dock-layout.test.ts
-          node --experimental-strip-types src/utils/focusTimer.test.ts
-          node --experimental-strip-types src/utils/devTools.test.ts
-          node --experimental-strip-types src/utils/updaterState.test.ts
-
-      - name: Run Rust unit tests & clippy
-        run: |
-          cargo test --manifest-path src-tauri/Cargo.toml --lib
-          cargo clippy --manifest-path src-tauri/Cargo.toml --lib
-
   publish:
-    name: Build & Publish (${{ matrix.target }})
-    needs: verify
+    name: Verify & Publish (${{ matrix.target }})
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -98,6 +49,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Add Rust macOS target
         run: |
@@ -114,6 +67,24 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck & build
+        run: |
+          pnpm exec tsc --noEmit
+          pnpm build
+
+      - name: Run frontend unit tests
+        run: |
+          node --experimental-strip-types src/dock-layout.test.ts
+          node --experimental-strip-types src/key-orbit-layout.test.ts
+          node --experimental-strip-types src/utils/focusTimer.test.ts
+          node --experimental-strip-types src/utils/devTools.test.ts
+          node --experimental-strip-types src/utils/updaterState.test.ts
+
+      - name: Run Rust unit tests & clippy
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+          cargo clippy --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Resolve signing & updater build options
         id: release_opts
@@ -169,6 +140,7 @@ jobs:
             ### 升级与数据保留
             - 您的配置、已保存图标与片段均保存在 `~/Library/Application Support/com.iconmanager.desktop/`，无论通过应用内「通用设置 → 版本与更新」升级，还是下载新 `.dmg` 覆盖「应用程序」，均无需卸载、数据完整保留。
             - 免费版因每次重新打包签名哈希变化，升级重启后首次修改应用图标时，macOS 可能会再次弹窗请您允许一次「App 管理」权限。
+            - 若您开启了悬浮球「显示按键」，升级后如遇「输入监控」仍显示未授权（系统开关看起来已是打开状态），请在「系统设置 → 隐私与安全性 → 输入监控」中选中旧的 `Icon Manager` 点 `-` 移除，再点 `+` 重新添加新版并重启应用。
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish_release }}
           prerelease: false
           uploadUpdaterJson: ${{ steps.release_opts.outputs.upload_updater }}
