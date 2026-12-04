@@ -12,9 +12,21 @@ export function isAppPath(path: string): boolean {
   return path.replace(/\/+$/, "").toLowerCase().endsWith(".app");
 }
 
+const ICON_SUFFIXES = [
+  ".png",
+  ".icns",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".heic",
+  ".heif",
+  ".tiff",
+  ".tif",
+];
+
 export function isIconPath(path: string): boolean {
   const lower = path.toLowerCase();
-  return lower.endsWith(".png") || lower.endsWith(".icns");
+  return ICON_SUFFIXES.some((suffix) => lower.endsWith(suffix));
 }
 
 export function fileNameFromPath(path: string): string {

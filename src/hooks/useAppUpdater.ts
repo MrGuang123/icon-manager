@@ -28,7 +28,7 @@ export type AppUpdaterController = {
 };
 
 const DEFAULT_UPDATER_INFO: UpdaterInfo = {
-  currentVersion: "1.1.0",
+  currentVersion: "1.2.0",
   releasesUrl: GITHUB_RELEASES_URL,
   updaterConfigured: false,
 };

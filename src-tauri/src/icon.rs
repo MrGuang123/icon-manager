@@ -15,9 +15,12 @@ use serde::Serialize;
 
 use crate::error::{AppError, ErrorCode};
 use crate::selection::{
-    base64_encode, inspect_app_path, inspect_icon_path, inspect_self_app_path,
+    base64_encode, inspect_app_path, inspect_icon_path, inspect_self_app_path, validate_icon_magic,
 };
-use crate::thumbnail::{thumbnail_png_from_bytes, thumbnail_png_from_nsimage};
+use crate::thumbnail::{
+    THUMBNAIL_SIZE, faithful_preview_from_bytes, faithful_preview_from_nsimage,
+    thumbnail_png_from_bytes, thumbnail_png_from_nsimage,
+};
 
 static ICON_APPLY_LOCK: Mutex<()> = Mutex::new(());
 
@@ -40,6 +43,9 @@ struct PreparedIcon {
 pub struct IconFilePreview {
     pub file_name: String,
     pub preview_data_url: String,
+    pub width: usize,
+    pub height: usize,
+    pub low_resolution: bool,
 }
 
 #[tauri::command]
@@ -50,10 +56,18 @@ pub fn inspect_icon(path: String) -> Result<IconFilePreview, AppError> {
     if bytes.len() as u64 != inspected.size_bytes {
         return Err(invalid_image("图标文件在读取时发生了变化，请重新选择。"));
     }
-    let preview = preview_png_bytes(&bytes)?;
+    decode_source_icon_bytes(inspected.format, &bytes)?;
+    let preview = faithful_preview_from_bytes(&bytes, THUMBNAIL_SIZE)?;
+    let longest = preview.original_width.max(preview.original_height);
     Ok(IconFilePreview {
         file_name: inspected.file_name,
-        preview_data_url: format!("data:image/png;base64,{}", base64_encode(&preview)),
+        preview_data_url: format!(
+            "data:image/png;base64,{}",
+            base64_encode(&preview.png_bytes)
+        ),
+        width: preview.original_width,
+        height: preview.original_height,
+        low_resolution: longest < 512,
     })
 }
 
@@ -103,14 +117,22 @@ pub(crate) fn clear_custom_icon(app_path: &str) -> Result<IconApplyResult, AppEr
 }
 
 pub(crate) fn system_icon_png(app_path: &str) -> Result<Vec<u8>, AppError> {
+    system_icon_png_inner(app_path, false)
+}
+
+pub(crate) fn faithful_system_icon_png(app_path: &str) -> Result<Vec<u8>, AppError> {
+    system_icon_png_inner(app_path, true)
+}
+
+fn system_icon_png_inner(app_path: &str, faithful: bool) -> Result<Vec<u8>, AppError> {
     let app = inspect_app_path(Path::new(app_path))?;
     #[cfg(test)]
     {
-        system_icon_png_on_main(app.path)
+        system_icon_png_on_main(app.path, faithful)
     }
     #[cfg(not(test))]
     {
-        run_on_main(move |_marker| system_icon_png_on_main(app.path))
+        run_on_main(move |_marker| system_icon_png_on_main(app.path, faithful))
     }
 }
 
@@ -158,14 +180,22 @@ pub(crate) fn clear_self_icon(self_app_path: &Path) -> Result<IconApplyResult, A
 }
 
 pub(crate) fn self_system_icon_png(self_app_path: &Path) -> Result<Vec<u8>, AppError> {
+    self_system_icon_png_inner(self_app_path, false)
+}
+
+pub(crate) fn faithful_self_system_icon_png(self_app_path: &Path) -> Result<Vec<u8>, AppError> {
+    self_system_icon_png_inner(self_app_path, true)
+}
+
+fn self_system_icon_png_inner(self_app_path: &Path, faithful: bool) -> Result<Vec<u8>, AppError> {
     let app = inspect_self_app_path(self_app_path)?;
     #[cfg(test)]
     {
-        system_icon_png_on_main(app.path)
+        system_icon_png_on_main(app.path, faithful)
     }
     #[cfg(not(test))]
     {
-        run_on_main(move |_marker| system_icon_png_on_main(app.path))
+        run_on_main(move |_marker| system_icon_png_on_main(app.path, faithful))
     }
 }
 
@@ -184,10 +214,14 @@ pub(crate) fn sync_runtime_app_icon(icon_bytes: &[u8]) -> Result<(), AppError> {
     }
 }
 
-fn system_icon_png_on_main(app_path: String) -> Result<Vec<u8>, AppError> {
+fn system_icon_png_on_main(app_path: String, faithful: bool) -> Result<Vec<u8>, AppError> {
     let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&app_path));
-    thumbnail_png_from_nsimage(&image)
-        .map_err(|_| AppError::new(ErrorCode::NativeApiFailed, "无法读取应用的系统图标。"))
+    let encoded = if faithful {
+        faithful_preview_from_nsimage(&image, THUMBNAIL_SIZE)
+    } else {
+        thumbnail_png_from_nsimage(&image)
+    };
+    encoded.map_err(|_| AppError::new(ErrorCode::NativeApiFailed, "无法读取应用的系统图标。"))
 }
 
 pub(crate) fn decode_png_bytes(bytes: &[u8]) -> Result<(), AppError> {
@@ -213,6 +247,18 @@ pub(crate) fn decode_icon_bytes(bytes: &[u8]) -> Result<(), AppError> {
         ErrorCode::InvalidImage,
         "请选择 PNG 或 ICNS 图标。",
     ))
+}
+
+pub(crate) fn decode_source_icon_bytes(format: &str, bytes: &[u8]) -> Result<(), AppError> {
+    validate_icon_magic(format, bytes)?;
+    match format {
+        "png" | "icns" => decode_icon_bytes(bytes),
+        _ => decode_image(
+            bytes,
+            "系统无法解码这张图片。",
+            "系统无法读取这张图片的尺寸。",
+        ),
+    }
 }
 
 pub(crate) fn preview_png_bytes(bytes: &[u8]) -> Result<Vec<u8>, AppError> {

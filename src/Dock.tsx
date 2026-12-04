@@ -30,7 +30,7 @@ import { useDockApps } from "./hooks/useDockApps";
 import { useFocusTimer } from "./hooks/useFocusTimer";
 import { paintScales, useSortDrag } from "./hooks/useSortDrag";
 import { useWindowDrag } from "./hooks/useWindowDrag";
-import type { DockDisplayMode, DockRingStyle, KeyOrbitTheme } from "./types/models";
+import type { DockDisplayMode, DockRingStyle, KeyOrbitStatus } from "./types/models";
 import { EYE_CARE_REMINDER } from "./utils/focusTimer";
 import "./dock.css";
 
@@ -41,12 +41,6 @@ const BOUNCE_TIMEOUT_MS = 8000;
 const TOAST_VISIBLE_MS = 4500;
 const TOAST_FADE_MS = 300;
 const HOVER_LABEL_MS = 300;
-
-export type KeyOrbitStatus = {
-  enabled: boolean;
-  permissionGranted: boolean;
-  theme: KeyOrbitTheme;
-};
 
 const INITIAL_LAYOUT: DockLayout = {
   view: "dock",
@@ -155,6 +149,12 @@ export function Dock() {
     enabled: false,
     permissionGranted: false,
     theme: "gold",
+    filterMode: "all",
+    excludedBundleIds: [],
+    fontSize: "medium",
+    duration: "medium",
+    combineShortcuts: false,
+    combineRepeats: false,
   });
   const [keyOrbitNotice, setKeyOrbitNotice] = useState<string | null>(null);
 
@@ -1147,9 +1147,7 @@ export function Dock() {
           reload={reload}
           initialTab={requestedTab}
           focus={focus}
-          keyOrbitEnabled={keyOrbitStatus.enabled}
-          keyOrbitPermissionGranted={keyOrbitStatus.permissionGranted}
-          keyOrbitTheme={keyOrbitStatus.theme}
+          keyOrbitStatus={keyOrbitStatus}
           keyOrbitNotice={keyOrbitNotice}
           onClearKeyOrbitNotice={() => setKeyOrbitNotice(null)}
           onRefreshKeyOrbitStatus={refreshKeyOrbitStatus}

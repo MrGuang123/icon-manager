@@ -6,7 +6,7 @@ import {
   iconNameFromFile,
   inspectManagedIcon,
   listBuiltinIcons,
-  managedIconPreview,
+  managedIconFaithfulPreview,
   pickManagedApp,
   pickManagedIcons,
   updateManagedApp,
@@ -18,6 +18,7 @@ import {
 import { Button } from "../components/Button";
 import { DropOverlay } from "../components/DropOverlay";
 import { FeedbackBanner, type Feedback } from "../components/FeedbackBanner";
+import { IconPreviewModal } from "../components/IconPreviewModal";
 import {
   CheckCircleIcon,
   ChevronLeftIcon,
@@ -26,6 +27,7 @@ import {
   InfoIcon,
   PlusIcon,
   TrashIcon,
+  ZoomInIcon,
 } from "../components/Icons";
 import { fileNameFromPath, isAppPath, isIconPath, useFileDrop } from "../hooks/useFileDrop";
 import type { AppEntry, EditorMode } from "../types/models";
@@ -36,6 +38,7 @@ type DraftIcon = {
   sourcePath?: string;
   name: string;
   previewDataUrl: string | null;
+  lowResolution?: boolean;
 };
 
 export type AppEditorHandle = {
@@ -76,6 +79,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
   const [loadingBundled, setLoadingBundled] = useState(false);
   const [loadingIcons, setLoadingIcons] = useState(Boolean(app));
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [previewIcon, setPreviewIcon] = useState<{ id: string; name: string } | null>(null);
   const feedbackRegion = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState<BusyState>(null);
 
@@ -104,7 +108,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
       const results = await Promise.allSettled(
         app.icons.map(async (icon) => ({
           icon,
-          preview: await managedIconPreview(icon.id),
+          preview: await managedIconFaithfulPreview(icon.id),
         })),
       );
       if (cancelled) {
@@ -185,6 +189,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
         sourcePath: item.path,
         name: item.name,
         previewDataUrl: item.previewDataUrl,
+        lowResolution: item.lowResolution,
       })),
     ]);
   }
@@ -211,7 +216,13 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
       const selected = await pickManagedIcons();
       if (selected.length > 0) {
         appendPngs(selected);
-        setFeedback({ tone: "success", message: `已加入 ${selected.length} 张图标，保存后才会写入图标库。` });
+        const lowResCount = selected.filter((item) => item.lowResolution).length;
+        setFeedback({
+          tone: lowResCount > 0 ? "info" : "success",
+          message: lowResCount > 0
+            ? `已加入 ${selected.length} 张图标（其中 ${lowResCount} 张低于 512px，在 Finder 大图标下可能发糊），保存后才会写入图标库。`
+            : `已加入 ${selected.length} 张图标，保存后才会写入图标库。`,
+        });
       }
     } catch (error) {
       setFeedback({ tone: "error", message: catalogError(error).message });
@@ -255,7 +266,13 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
           message: `已加入 ${added.length} 张，${failures.length} 张无法导入。${failures.join("；")}`,
         });
       } else if (added.length > 0) {
-        setFeedback({ tone: "success", message: `已加入 ${added.length} 张图标，保存后才会写入图标库。` });
+        const lowResCount = added.filter((item) => item.lowResolution).length;
+        setFeedback({
+          tone: lowResCount > 0 ? "info" : "success",
+          message: lowResCount > 0
+            ? `已加入 ${added.length} 张图标（其中 ${lowResCount} 张低于 512px，在 Finder 大图标下可能发糊），保存后才会写入图标库。`
+            : `已加入 ${added.length} 张图标，保存后才会写入图标库。`,
+        });
       }
     } finally {
       setBusy(null);
@@ -266,7 +283,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
     const appPaths = paths.filter(isAppPath);
     const pngPaths = paths.filter(isIconPath);
     if (appPaths.length === 0 && pngPaths.length === 0) {
-      setFeedback({ tone: "info", message: "只支持拖入 .app 应用包、PNG 或 ICNS 图标。" });
+      setFeedback({ tone: "info", message: "只支持拖入 .app 应用包，或 PNG / ICNS / JPG / WebP / HEIC / TIFF 图标。" });
       return;
     }
     if (appPaths.length > 0) {
@@ -296,7 +313,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
       ? "会自动读取应用名称和 Bundle Identifier。"
       : kinds.pngs > 0
         ? "图标会先加入草稿，点击保存后才写入本地图标库。"
-        : "本应用记录不支持改绑为其他 .app，请拖入 PNG 或 ICNS 图标。";
+        : "本应用记录不支持改绑为其他 .app，请拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF 图标。";
 
   function removeIcon(icon: DraftIcon) {
     setIcons((current) => current.filter((item) => item.key !== icon.key));
@@ -420,14 +437,14 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                   图标
                   <span className="count-badge count-badge-sm ml-2">{displayedIconCount}</span>
                 </h2>
-                <p className="section-desc">支持 PNG 和 ICNS。可以一次选择多张，也可以直接拖入窗口。</p>
+                <p className="section-desc">支持 PNG、ICNS、JPG、WebP、HEIC 和 TIFF。可一次选择多张，也可以直接拖入窗口。</p>
               </div>
               <Button
                 variant="primary"
                 size="sm"
                 disabled={isBusy}
                 onClick={() => void addPngs()}
-                title="可多选 PNG 或 ICNS；也可以把它们拖进窗口"
+                title="可多选 PNG、ICNS、JPG、WebP、HEIC 或 TIFF；也可以把它们拖进窗口"
               >
                 {busy === "icons" ? <span className="spinner" aria-hidden="true" /> : <PlusIcon width={14} height={14} />}
                 {busy === "icons" ? "正在导入…" : "添加图标"}
@@ -470,8 +487,8 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                   {loadingBundled
                     ? "有对应素材时会在保存时自动加入。"
                     : mode === "create"
-                      ? "可以先保存应用，之后在列表里添加图标。也可以现在拖入 PNG 或 ICNS。"
-                      : "拖入 PNG 或 ICNS，或点击「添加图标」。编辑时至少保留一张图标。"}
+                      ? "可以先保存应用，之后在列表里添加图标。也可以现在拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF。"
+                      : "拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF，或点击「添加图标」。编辑时至少保留一张图标。"}
                 </p>
                 <Button variant="secondary" size="sm" disabled={isBusy} onClick={() => void addPngs()}>
                   <PlusIcon width={14} height={14} />
@@ -486,6 +503,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                     icon={icon}
                     disabled={isBusy}
                     onChangeName={(name) => updateName(icon.key, name)}
+                    onPreview={icon.existingId ? () => setPreviewIcon({ id: icon.existingId!, name: icon.name }) : undefined}
                     onRemove={() => removeIcon(icon)}
                   />
                 ))}
@@ -494,7 +512,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                   className="add-tile"
                   disabled={isBusy}
                   onClick={() => void addPngs()}
-                  title="继续添加 PNG 或 ICNS"
+                  title="继续添加 PNG、ICNS、JPG、WebP、HEIC 或 TIFF"
                 >
                   <PlusIcon width={20} height={20} />
                   <span>添加图标</span>
@@ -541,6 +559,13 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
       </div>
 
       <DropOverlay visible={dragging} title={dropTitle} detail={dropDetail} />
+
+      <IconPreviewModal
+        open={previewIcon !== null}
+        iconId={previewIcon?.id ?? null}
+        iconName={previewIcon?.name ?? ""}
+        onClose={() => setPreviewIcon(null)}
+      />
     </main>
   );
 }
@@ -549,11 +574,13 @@ function EditorIconCard({
   icon,
   disabled,
   onChangeName,
+  onPreview,
   onRemove,
 }: {
   icon: DraftIcon;
   disabled: boolean;
   onChangeName: (name: string) => void;
+  onPreview?: () => void;
   onRemove: () => void;
 }) {
   return (
@@ -567,6 +594,19 @@ function EditorIconCard({
             <span>预览不可用</span>
           </span>
         )}
+        {onPreview ? (
+          <Button
+            size="icon-sm"
+            variant="secondary"
+            className="icon-zoom"
+            aria-label={`放大预览 ${icon.name}`}
+            title="查看大图预览"
+            disabled={disabled}
+            onClick={onPreview}
+          >
+            <ZoomInIcon width={13} height={13} />
+          </Button>
+        ) : null}
         <Button
           size="icon-sm"
           variant="danger"
@@ -590,7 +630,13 @@ function EditorIconCard({
           onChange={(event) => onChangeName(event.currentTarget.value)}
         />
       </label>
-      <p className="editor-icon-meta">{icon.existingId ? "已保存" : "待保存"}</p>
+      <p className="editor-icon-meta">
+        {icon.lowResolution
+          ? "在 Finder 大图标下可能发糊"
+          : icon.existingId
+            ? "已保存"
+            : "待保存"}
+      </p>
     </article>
   );
 }

@@ -19,8 +19,10 @@ use crate::dock_window::{
 };
 use crate::error::{AppError, ErrorCode};
 use crate::key_orbit_input;
-use crate::model::KeyOrbitTheme;
-use crate::storage::IconStore;
+use crate::model::{
+    KeyOrbitDuration, KeyOrbitFilterMode, KeyOrbitFontSize, KeyOrbitTheme,
+};
+use crate::storage::{IconStore, KeyOrbitPreferencesUpdate};
 
 const ORBIT_LABEL: &str = "key-orbit";
 const LAYOUT_EVENT: &str = "key-orbit-layout";
@@ -31,14 +33,19 @@ const RADIUS_X: f64 = 76.0;
 const RADIUS_Y: f64 = 46.0;
 const PADDING: f64 = 30.0;
 const MAX_SLOTS: usize = 16;
-const LIFETIME: Duration = Duration::from_millis(2000);
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyOrbitStatus {
     pub enabled: bool,
     pub permission_granted: bool,
     pub theme: KeyOrbitTheme,
+    pub filter_mode: KeyOrbitFilterMode,
+    pub excluded_bundle_ids: Vec<String>,
+    pub font_size: KeyOrbitFontSize,
+    pub duration: KeyOrbitDuration,
+    pub combine_shortcuts: bool,
+    pub combine_repeats: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -51,12 +58,28 @@ struct OrbitLayout {
     visible_slots: usize,
     focus_ring_active: bool,
     theme: KeyOrbitTheme,
+    font_scale: f64,
+    lifetime_ms: u64,
+    combine_repeats: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GlyphKind {
+    #[default]
+    Normal,
+    Modifier,
+    Action,
+    Combo,
+    Lock,
+    Ime,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GlyphEvent {
     glyph: String,
+    kind: GlyphKind,
     age_ms: u64,
     seq: u64,
 }
@@ -67,12 +90,22 @@ struct Session {
     ready: bool,
     focus_ring_active: bool,
     theme: KeyOrbitTheme,
+    filter_mode: KeyOrbitFilterMode,
+    excluded_bundle_ids: Vec<String>,
+    font_size: KeyOrbitFontSize,
+    duration: KeyOrbitDuration,
+    combine_shortcuts: bool,
+    combine_repeats: bool,
     layout: Option<OrbitLayout>,
-    pending: VecDeque<(Instant, String)>,
+    pending: VecDeque<(Instant, String, GlyphKind)>,
     activity_seq: u64,
 }
 
 impl Session {
+    fn lifetime(&self) -> Duration {
+        Duration::from_millis(self.duration.lifetime_ms())
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.activity_seq = self.activity_seq.saturating_add(1);
         self.activity_seq
@@ -213,9 +246,16 @@ fn layout_orbit(
     screen: NSRect,
     focus_ring_active: bool,
     theme: KeyOrbitTheme,
+    font_size: KeyOrbitFontSize,
+    duration: KeyOrbitDuration,
+    combine_repeats: bool,
 ) -> Option<(NSRect, OrbitLayout)> {
-    let half_w = RADIUS_X + PADDING;
-    let half_h = RADIUS_Y + PADDING;
+    let font_scale = font_size.scale();
+    let radius_x = RADIUS_X * font_scale;
+    let radius_y = RADIUS_Y * font_scale;
+    let padding = PADDING * font_scale;
+    let half_w = radius_x + padding;
+    let half_h = radius_y + padding;
     let left = (center.x - half_w).max(screen.origin.x);
     let right = (center.x + half_w).min(screen.origin.x + screen.size.width);
     let bottom = (center.y - half_h).max(screen.origin.y);
@@ -232,11 +272,14 @@ fn layout_orbit(
         OrbitLayout {
             center_x: center.x - left,
             center_y: top - center.y,
-            radius_x: RADIUS_X,
-            radius_y: RADIUS_Y,
+            radius_x,
+            radius_y,
             visible_slots: MAX_SLOTS,
             focus_ring_active,
             theme,
+            font_scale,
+            lifetime_ms: duration.lifetime_ms(),
+            combine_repeats,
         },
     ))
 }
@@ -265,9 +308,17 @@ fn clear_overlay(app: &AppHandle, mtm: MainThreadMarker) -> Result<(), AppError>
 pub fn sync_from_dock(dock: &WebviewWindow, mtm: MainThreadMarker) -> Result<(), AppError> {
     let app = dock.app_handle();
     let state = app.state::<KeyOrbitState>();
-    let (enabled, focus_ring_active, theme) = {
+    let (enabled, focus_ring_active, theme, font_size, duration, combine_repeats, lifetime) = {
         let session = state.lock();
-        (session.enabled, session.focus_ring_active, session.theme)
+        (
+            session.enabled,
+            session.focus_ring_active,
+            session.theme,
+            session.font_size,
+            session.duration,
+            session.combine_repeats,
+            session.lifetime(),
+        )
     };
     if !enabled {
         return Ok(());
@@ -284,7 +335,15 @@ pub fn sync_from_dock(dock: &WebviewWindow, mtm: MainThreadMarker) -> Result<(),
     else {
         return clear_overlay(app, mtm);
     };
-    let Some((frame, layout)) = layout_orbit(center, screen, focus_ring_active, theme) else {
+    let Some((frame, layout)) = layout_orbit(
+        center,
+        screen,
+        focus_ring_active,
+        theme,
+        font_size,
+        duration,
+        combine_repeats,
+    ) else {
         return clear_overlay(app, mtm);
     };
 
@@ -310,13 +369,13 @@ pub fn sync_from_dock(dock: &WebviewWindow, mtm: MainThreadMarker) -> Result<(),
     if !pending.is_empty() {
         let now = Instant::now();
         let mut show = false;
-        for (born, glyph) in pending
+        for (born, glyph, kind) in pending
             .into_iter()
-            .filter(|(born, _)| now.duration_since(*born) < LIFETIME)
+            .filter(|(born, _, _)| now.duration_since(*born) < lifetime)
         {
             let age_ms = now.duration_since(born).as_millis() as u64;
             let seq = state.lock().next_seq();
-            emit(app, GLYPH_EVENT, GlyphEvent { glyph, age_ms, seq })?;
+            emit(app, GLYPH_EVENT, GlyphEvent { glyph, kind, age_ms, seq })?;
             show = true;
         }
         if show && !native.isVisible() {
@@ -345,24 +404,124 @@ pub fn sync_fullscreen_from_dock(
     Ok(())
 }
 
-fn valid_glyph(glyph: &str) -> bool {
+fn valid_glyph_event(glyph: &str, kind: GlyphKind) -> bool {
+    match kind {
+        GlyphKind::Lock => glyph == "__LOCK__",
+        GlyphKind::Ime => matches!(glyph, "中" | "あ" | "한" | "A"),
+        GlyphKind::Normal => {
+            let mut chars = glyph.chars();
+            chars.next().is_some_and(|ch| ch.is_ascii_graphic()) && chars.next().is_none()
+        }
+        GlyphKind::Modifier => {
+            let mut chars = glyph.chars();
+            chars.next().is_some_and(is_modifier_char) && chars.next().is_none()
+        }
+        GlyphKind::Action => is_action_glyph(glyph),
+        GlyphKind::Combo => is_valid_combo_glyph(glyph),
+    }
+}
+
+pub(crate) fn classify_single_glyph(glyph: &str) -> GlyphKind {
     let mut chars = glyph.chars();
-    chars.next().is_some_and(|char| {
-        (char.is_ascii_graphic()
-            || matches!(
-                char,
-                '⌘' | '⇧' | '⌥' | '⌃' | '⇪' | '␣' | '⏎' | '⌫' | '⇥' | '⎋' | '⌦' | '←' | '→' | '↑' | '↓'
-            ))
-            && chars.next().is_none()
-    })
+    if let Some(ch) = chars.next()
+        && chars.next().is_none()
+        && is_modifier_char(ch)
+    {
+        return GlyphKind::Modifier;
+    }
+    if is_action_glyph(glyph) {
+        return GlyphKind::Action;
+    }
+    GlyphKind::Normal
+}
+
+fn is_modifier_char(ch: char) -> bool {
+    matches!(ch, '⌘' | '⇧' | '⌥' | '⌃' | '⇪')
+}
+
+fn is_action_glyph(glyph: &str) -> bool {
+    if is_function_key_glyph(glyph) {
+        return true;
+    }
+    let mut chars = glyph.chars();
+    chars.next().is_some_and(is_action_symbol_char) && chars.next().is_none()
+}
+
+fn is_valid_combo_glyph(glyph: &str) -> bool {
+    const ORDER: [char; 4] = ['⌃', '⌥', '⇧', '⌘'];
+    let mut min_order = 0usize;
+    let mut mod_count = 0usize;
+    let mut rest_offset = 0usize;
+    for (idx, ch) in glyph.char_indices() {
+        if let Some(pos) = ORDER.iter().position(|item| *item == ch) {
+            if pos < min_order {
+                return false;
+            }
+            min_order = pos + 1;
+            mod_count += 1;
+            rest_offset = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if mod_count == 0 || rest_offset >= glyph.len() {
+        return false;
+    }
+    let rest = &glyph[rest_offset..];
+    valid_glyph_event(rest, GlyphKind::Normal) || valid_glyph_event(rest, GlyphKind::Action)
+}
+
+#[cfg(test)]
+fn valid_glyph(glyph: &str) -> bool {
+    valid_glyph_event(glyph, classify_single_glyph(glyph))
+}
+
+fn is_function_key_glyph(glyph: &str) -> bool {
+    matches!(
+        glyph,
+        "F1" | "F2"
+            | "F3"
+            | "F4"
+            | "F5"
+            | "F6"
+            | "F7"
+            | "F8"
+            | "F9"
+            | "F10"
+            | "F11"
+            | "F12"
+    )
+}
+
+fn is_action_symbol_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '␣' | '⏎' | '⌫' | '⇥' | '⎋' | '⌦' | '↖' | '↘' | '⇞' | '⇟' | '←' | '→' | '↑' | '↓'
+    )
 }
 
 pub fn initialize_from_store(app: &AppHandle) {
-    let theme = IconStore::open_for_app(app)
-        .and_then(|store| store.load())
-        .map(|config| config.key_orbit_theme)
-        .unwrap_or_default();
-    app.state::<KeyOrbitState>().lock().theme = theme;
+    if let Ok(config) = IconStore::open_for_app(app).and_then(|store| store.load()) {
+        let state = app.state::<KeyOrbitState>();
+        let mut session = state.lock();
+        session.theme = config.key_orbit_theme;
+        session.filter_mode = config.key_orbit_filter_mode;
+        session.excluded_bundle_ids = config.key_orbit_excluded_bundle_ids;
+        session.font_size = config.key_orbit_font_size;
+        session.duration = config.key_orbit_duration;
+        session.combine_shortcuts = config.key_orbit_combine_shortcuts;
+        session.combine_repeats = config.key_orbit_combine_repeats;
+    }
+}
+
+pub(crate) fn current_input_policy(app: &AppHandle) -> (KeyOrbitFilterMode, bool, Vec<String>) {
+    let state = app.state::<KeyOrbitState>();
+    let session = state.lock();
+    (
+        session.filter_mode,
+        session.combine_shortcuts,
+        session.excluded_bundle_ids.clone(),
+    )
 }
 
 pub fn is_enabled(app: &AppHandle) -> bool {
@@ -371,27 +530,31 @@ pub fn is_enabled(app: &AppHandle) -> bool {
 
 fn current_status(app: &AppHandle) -> KeyOrbitStatus {
     let state = app.state::<KeyOrbitState>();
-    let (enabled, theme) = {
-        let session = state.lock();
-        (session.enabled, session.theme)
-    };
+    let session = state.lock();
     KeyOrbitStatus {
-        enabled,
+        enabled: session.enabled,
         permission_granted: key_orbit_input::has_input_monitoring_access(),
-        theme,
+        theme: session.theme,
+        filter_mode: session.filter_mode,
+        excluded_bundle_ids: session.excluded_bundle_ids.clone(),
+        font_size: session.font_size,
+        duration: session.duration,
+        combine_shortcuts: session.combine_shortcuts,
+        combine_repeats: session.combine_repeats,
     }
 }
 
-fn emit_status(app: &AppHandle, status: KeyOrbitStatus) {
+fn emit_status(app: &AppHandle, status: &KeyOrbitStatus) {
     let _ = app.emit_to(EventTarget::webview_window(DOCK_LABEL), STATUS_EVENT, status);
 }
 
-fn queue_pending_glyph(session: &mut Session, glyph: String, capacity: usize) {
+fn queue_pending_glyph(session: &mut Session, glyph: String, kind: GlyphKind, capacity: usize) {
     let now = Instant::now();
+    let lifetime = session.lifetime();
     session
         .pending
-        .retain(|(born, _)| now.duration_since(*born) < LIFETIME);
-    session.pending.push_back((now, glyph));
+        .retain(|(born, _, _)| now.duration_since(*born) < lifetime);
+    session.pending.push_back((now, glyph, kind));
     while session.pending.len() > capacity.max(1) {
         session.pending.pop_front();
     }
@@ -407,8 +570,13 @@ pub fn shutdown(app: &AppHandle) {
     }
 }
 
-pub fn handle_captured_glyph(app: &AppHandle, glyph: String, mtm: MainThreadMarker) {
-    if !valid_glyph(&glyph) || !is_enabled(app) {
+pub fn handle_captured_glyph(
+    app: &AppHandle,
+    glyph: String,
+    kind: GlyphKind,
+    mtm: MainThreadMarker,
+) {
+    if !valid_glyph_event(&glyph, kind) || !is_enabled(app) {
         return;
     }
     let Some(dock) = app.get_webview_window(DOCK_LABEL) else {
@@ -422,7 +590,7 @@ pub fn handle_captured_glyph(app: &AppHandle, glyph: String, mtm: MainThreadMark
     if matches!(view, DockView::Ring) {
         let mut session = state.lock();
         let capacity = session.layout.map_or(MAX_SLOTS, |layout| layout.visible_slots);
-        queue_pending_glyph(&mut session, glyph, capacity);
+        queue_pending_glyph(&mut session, glyph, kind, capacity);
         drop(session);
         let _ = app.emit_to(
             EventTarget::webview_window(DOCK_LABEL),
@@ -445,7 +613,7 @@ pub fn handle_captured_glyph(app: &AppHandle, glyph: String, mtm: MainThreadMark
             return;
         };
         if !session.ready {
-            queue_pending_glyph(&mut session, glyph, layout.visible_slots);
+            queue_pending_glyph(&mut session, glyph, kind, layout.visible_slots);
             return;
         }
         session.next_seq()
@@ -453,7 +621,18 @@ pub fn handle_captured_glyph(app: &AppHandle, glyph: String, mtm: MainThreadMark
     let Some(overlay) = app.get_webview_window(ORBIT_LABEL) else {
         return;
     };
-    if emit(app, GLYPH_EVENT, GlyphEvent { glyph, age_ms: 0, seq }).is_err() {
+    if emit(
+        app,
+        GLYPH_EVENT,
+        GlyphEvent {
+            glyph,
+            kind,
+            age_ms: 0,
+            seq,
+        },
+    )
+    .is_err()
+    {
         return;
     }
     if let Ok(native) = native_window(&overlay, mtm)
@@ -489,14 +668,14 @@ pub fn set_key_orbit_enabled(
             state.lock().enabled = false;
             clear_overlay(app, mtm)?;
             let status = current_status(app);
-            emit_status(app, status);
+            emit_status(app, &status);
             return Ok(status);
         }
 
         if !key_orbit_input::has_input_monitoring_access() {
             let _ = key_orbit_input::request_input_monitoring_access();
             let status = current_status(app);
-            emit_status(app, status);
+            emit_status(app, &status);
             return Err(AppError::new(
                 ErrorCode::PermissionDenied,
                 "需要「输入监控」权限才能实时显示键盘按键。若系统设置中开关已是打开状态但仍提示未授权（常见于版本升级或重新打包后），请先在「输入监控」中选中 Icon Manager 点「-」移除旧记录，再点「+」重新添加并重启应用。",
@@ -508,7 +687,7 @@ pub fn set_key_orbit_enabled(
             state.lock().enabled = false;
             let _ = clear_overlay(app, mtm);
             let status = current_status(app);
-            emit_status(app, status);
+            emit_status(app, &status);
             return Err(error);
         }
         state.lock().enabled = true;
@@ -517,11 +696,11 @@ pub fn set_key_orbit_enabled(
             state.lock().enabled = false;
             let _ = clear_overlay(app, mtm);
             let status = current_status(app);
-            emit_status(app, status);
+            emit_status(app, &status);
             return Err(error);
         }
         let status = current_status(app);
-        emit_status(app, status);
+        emit_status(app, &status);
         Ok(status)
     })
 }
@@ -532,22 +711,26 @@ pub fn key_orbit_ready(window: WebviewWindow) -> Result<(), AppError> {
     dispatch2::run_on_main(move |mtm| {
         let app = window.app_handle();
         let state = app.state::<KeyOrbitState>();
-        let (layout, pending) = {
+        let (layout, pending, lifetime) = {
             let mut session = state.lock();
             session.ready = true;
-            (session.layout, std::mem::take(&mut session.pending))
+            (
+                session.layout,
+                std::mem::take(&mut session.pending),
+                session.lifetime(),
+            )
         };
         if let Some(layout) = layout {
             emit(app, LAYOUT_EVENT, layout)?;
             let now = Instant::now();
             let mut show = false;
-            for (born, glyph) in pending
+            for (born, glyph, kind) in pending
                 .into_iter()
-                .filter(|(born, _)| now.duration_since(*born) < LIFETIME)
+                .filter(|(born, _, _)| now.duration_since(*born) < lifetime)
             {
                 let age_ms = now.duration_since(born).as_millis() as u64;
                 let seq = state.lock().next_seq();
-                emit(app, GLYPH_EVENT, GlyphEvent { glyph, age_ms, seq })?;
+                emit(app, GLYPH_EVENT, GlyphEvent { glyph, kind, age_ms, seq })?;
                 show = true;
             }
             if show {
@@ -602,7 +785,37 @@ pub fn set_key_orbit_theme(
             emit(app, LAYOUT_EVENT, layout)?;
         }
         let status = current_status(app);
-        emit_status(app, status);
+        emit_status(app, &status);
+        Ok(status)
+    })
+}
+
+#[tauri::command]
+pub fn update_key_orbit_preferences(
+    window: WebviewWindow,
+    preferences: KeyOrbitPreferencesUpdate,
+) -> Result<KeyOrbitStatus, AppError> {
+    require_window(&window, DOCK_LABEL)?;
+    let app = window.app_handle();
+    let config = IconStore::open_for_app(app)?.update_key_orbit_preferences(preferences)?;
+    dispatch2::run_on_main(move |mtm| {
+        let app = window.app_handle();
+        let state = app.state::<KeyOrbitState>();
+        let enabled = {
+            let mut session = state.lock();
+            session.filter_mode = config.key_orbit_filter_mode;
+            session.excluded_bundle_ids = config.key_orbit_excluded_bundle_ids;
+            session.font_size = config.key_orbit_font_size;
+            session.duration = config.key_orbit_duration;
+            session.combine_shortcuts = config.key_orbit_combine_shortcuts;
+            session.combine_repeats = config.key_orbit_combine_repeats;
+            session.enabled
+        };
+        if enabled {
+            sync_from_dock(&window, mtm)?;
+        }
+        let status = current_status(app);
+        emit_status(app, &status);
         Ok(status)
     })
 }
@@ -640,14 +853,29 @@ mod tests {
     #[test]
     fn accepts_single_ascii_or_display_symbol() {
         for glyph in [
-            "A", "@", "<", "⌘", "⇧", "⌥", "⌃", "⇪", "␣", "⏎", "⌫", "⇥", "⎋", "⌦", "←", "→",
-            "↑", "↓",
+            "A", "@", "<", "⌘", "⇧", "⌥", "⌃", "⇪", "␣", "⏎", "⌫", "⇥", "⎋", "⌦", "↖", "↘",
+            "⇞", "⇟", "←", "→", "↑", "↓", "F1", "F10", "F12",
         ] {
             assert!(valid_glyph(glyph));
         }
-        for glyph in ["", " ", "\n", "ab", "⌘A", "中"] {
+        for glyph in ["", " ", "\n", "ab", "F0", "F13", "⌘A", "中"] {
             assert!(!valid_glyph(glyph));
         }
+
+        assert!(valid_glyph_event("__LOCK__", GlyphKind::Lock));
+        assert!(!valid_glyph_event("🔒", GlyphKind::Lock));
+        assert!(valid_glyph_event("中", GlyphKind::Ime));
+        assert!(valid_glyph_event("あ", GlyphKind::Ime));
+        assert!(valid_glyph_event("한", GlyphKind::Ime));
+        assert!(valid_glyph_event("A", GlyphKind::Ime));
+        assert!(!valid_glyph_event("B", GlyphKind::Ime));
+
+        assert!(valid_glyph_event("⌘C", GlyphKind::Combo));
+        assert!(valid_glyph_event("⇧⌘A", GlyphKind::Combo));
+        assert!(valid_glyph_event("⌃⌥⇧⌘F12", GlyphKind::Combo));
+        assert!(!valid_glyph_event("⌘⇧A", GlyphKind::Combo));
+        assert!(!valid_glyph_event("A", GlyphKind::Combo));
+        assert!(!valid_glyph_event("⌘", GlyphKind::Combo));
     }
 
     #[test]
@@ -658,11 +886,17 @@ mod tests {
             screen,
             false,
             KeyOrbitTheme::Gold,
+            KeyOrbitFontSize::Medium,
+            KeyOrbitDuration::Medium,
+            false,
         )
         .unwrap();
         assert_eq!(centered.visible_slots, MAX_SLOTS);
         assert_eq!(centered.radius_x, RADIUS_X);
         assert_eq!(centered.radius_y, RADIUS_Y);
+        assert_eq!(centered.font_scale, 1.0);
+        assert_eq!(centered.lifetime_ms, 2000);
+        assert!(!centered.combine_repeats);
         assert!(!centered.focus_ring_active);
         assert_eq!(centered.theme, KeyOrbitTheme::Gold);
         assert_eq!(centered_frame.size.width, 2.0 * (RADIUS_X + PADDING));
@@ -670,12 +904,23 @@ mod tests {
 
         // Near bottom-left edge of a negative-x secondary display: keep full orbit and clip to screen.
         let left_bottom = NSPoint::new(-864.0, 66.0);
-        let (lb_frame, lb_layout) =
-            layout_orbit(left_bottom, screen, true, KeyOrbitTheme::Jade).unwrap();
+        let (lb_frame, lb_layout) = layout_orbit(
+            left_bottom,
+            screen,
+            true,
+            KeyOrbitTheme::Jade,
+            KeyOrbitFontSize::Small,
+            KeyOrbitDuration::Short,
+            true,
+        )
+        .unwrap();
         assert_eq!(lb_frame.origin.x, screen.origin.x);
         assert_eq!(lb_frame.origin.y, screen.origin.y);
-        assert_eq!(lb_layout.radius_x, RADIUS_X);
-        assert_eq!(lb_layout.radius_y, RADIUS_Y);
+        assert_eq!(lb_layout.radius_x, RADIUS_X * 0.85);
+        assert_eq!(lb_layout.radius_y, RADIUS_Y * 0.85);
+        assert_eq!(lb_layout.font_scale, 0.85);
+        assert_eq!(lb_layout.lifetime_ms, 1500);
+        assert!(lb_layout.combine_repeats);
         assert_eq!(lb_layout.visible_slots, MAX_SLOTS);
         assert!(lb_layout.focus_ring_active);
         assert_eq!(lb_layout.theme, KeyOrbitTheme::Jade);
@@ -687,8 +932,16 @@ mod tests {
 
         // Near top-right edge: frame never spills past screen max-x or max-y.
         let right_top = NSPoint::new(-24.0, 708.0);
-        let (rt_frame, rt_layout) =
-            layout_orbit(right_top, screen, false, KeyOrbitTheme::Aurora).unwrap();
+        let (rt_frame, rt_layout) = layout_orbit(
+            right_top,
+            screen,
+            false,
+            KeyOrbitTheme::Aurora,
+            KeyOrbitFontSize::Large,
+            KeyOrbitDuration::Long,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             rt_frame.origin.x + rt_frame.size.width,
             screen.origin.x + screen.size.width
@@ -697,8 +950,9 @@ mod tests {
             rt_frame.origin.y + rt_frame.size.height,
             screen.origin.y + screen.size.height
         );
-        assert_eq!(rt_layout.radius_x, RADIUS_X);
-        assert_eq!(rt_layout.radius_y, RADIUS_Y);
+        assert_eq!(rt_layout.radius_x, RADIUS_X * 1.2);
+        assert_eq!(rt_layout.radius_y, RADIUS_Y * 1.2);
+        assert_eq!(rt_layout.lifetime_ms, 3000);
         assert_eq!(rt_layout.theme, KeyOrbitTheme::Aurora);
         assert_eq!(rt_frame.origin.x + rt_layout.center_x, right_top.x);
         assert_eq!(
@@ -707,7 +961,18 @@ mod tests {
         );
 
         // Completely off-screen returns None.
-        assert!(layout_orbit(NSPoint::new(300.0, 400.0), screen, false, KeyOrbitTheme::Gold).is_none());
+        assert!(
+            layout_orbit(
+                NSPoint::new(300.0, 400.0),
+                screen,
+                false,
+                KeyOrbitTheme::Gold,
+                KeyOrbitFontSize::Medium,
+                KeyOrbitDuration::Medium,
+                false,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -732,7 +997,9 @@ mod tests {
         assert!(!session.should_hide_for_idle(seq1));
         assert!(session.should_hide_for_idle(seq2));
 
-        session.pending.push_back((Instant::now(), "A".to_string()));
+        session
+            .pending
+            .push_back((Instant::now(), "A".to_string(), GlyphKind::Normal));
         assert!(!session.should_hide_for_idle(seq2));
         session.pending.clear();
         assert!(session.should_hide_for_idle(seq2));

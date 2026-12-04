@@ -156,6 +156,7 @@ pub(crate) fn inspect_png_path(path: &Path) -> Result<PngSelection, AppError> {
     })
 }
 
+#[derive(Debug)]
 pub(crate) struct IconFile {
     pub path: PathBuf,
     pub file_name: String,
@@ -167,13 +168,13 @@ pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, AppError> {
     if !path.is_absolute() {
         return Err(AppError::new(
             ErrorCode::InvalidImage,
-            "请通过文件选择器选择 PNG 或 ICNS 图标。",
+            "请通过文件选择器选择 PNG、ICNS、JPG、WebP、HEIC 或 TIFF 图标。",
         ));
     }
     let Some(format) = icon_format(path) else {
         return Err(AppError::new(
             ErrorCode::InvalidImage,
-            "请选择 PNG 或 ICNS 图标。",
+            "请选择 PNG、ICNS、JPG、WebP、HEIC 或 TIFF 图标（不支持 SVG 和 GIF）。",
         ));
     };
     let canonical = canonicalize_existing(path, "找不到该图标文件。")?;
@@ -198,14 +199,7 @@ pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, AppError> {
         ));
     }
     let bytes = fs::read(&canonical).map_err(|error| map_io_error(error, "找不到该图标文件。"))?;
-    if format == "png" {
-        png_dimensions(&bytes)?;
-    } else if bytes.len() < 8 || &bytes[..4] != b"icns" {
-        return Err(AppError::new(
-            ErrorCode::InvalidImage,
-            "这个文件不是有效的 ICNS 图标。",
-        ));
-    }
+    validate_icon_magic(format, &bytes)?;
     Ok(IconFile {
         path: canonical.clone(),
         file_name: file_name_string(&canonical)?,
@@ -214,12 +208,102 @@ pub(crate) fn inspect_icon_path(path: &Path) -> Result<IconFile, AppError> {
     })
 }
 
+pub(crate) fn validate_icon_magic(format: &str, bytes: &[u8]) -> Result<(), AppError> {
+    match format {
+        "png" => {
+            png_dimensions(bytes)?;
+            Ok(())
+        }
+        "icns" => {
+            if bytes.len() >= 8 && &bytes[..4] == b"icns" {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::InvalidImage,
+                    "这个文件不是有效的 ICNS 图标。",
+                ))
+            }
+        }
+        "jpeg" => {
+            if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::InvalidImage,
+                    "这个文件不是有效的 JPEG 图片。",
+                ))
+            }
+        }
+        "webp" => {
+            if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::InvalidImage,
+                    "这个文件不是有效的 WebP 图片。",
+                ))
+            }
+        }
+        "heic" => {
+            if is_valid_heic_header(bytes) {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::InvalidImage,
+                    "这个文件不是有效的 HEIC/HEIF 图片。",
+                ))
+            }
+        }
+        "tiff" => {
+            if bytes.len() >= 4 && (&bytes[..4] == b"II*\0" || &bytes[..4] == b"MM\0*") {
+                Ok(())
+            } else {
+                Err(AppError::new(
+                    ErrorCode::InvalidImage,
+                    "这个文件不是有效的 TIFF 图片。",
+                ))
+            }
+        }
+        _ => Err(AppError::new(
+            ErrorCode::InvalidImage,
+            "不支持该图标格式。",
+        )),
+    }
+}
+
+fn is_valid_heic_header(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = if box_len == 0 {
+        bytes.len()
+    } else if box_len < 16 || box_len > bytes.len() {
+        return false;
+    } else {
+        box_len
+    };
+    let is_heic_brand = |brand: &[u8]| matches!(brand, b"heic" | b"heix" | b"mif1" | b"msf1");
+    if is_heic_brand(&bytes[8..12]) {
+        return true;
+    }
+    bytes[16..end].chunks_exact(4).any(is_heic_brand)
+}
+
 fn icon_format(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?;
     if extension.eq_ignore_ascii_case("png") {
         Some("png")
     } else if extension.eq_ignore_ascii_case("icns") {
         Some("icns")
+    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        Some("jpeg")
+    } else if extension.eq_ignore_ascii_case("webp") {
+        Some("webp")
+    } else if extension.eq_ignore_ascii_case("heic") || extension.eq_ignore_ascii_case("heif") {
+        Some("heic")
+    } else if extension.eq_ignore_ascii_case("tiff") || extension.eq_ignore_ascii_case("tif") {
+        Some("tiff")
     } else {
         None
     }
@@ -616,5 +700,55 @@ mod tests {
     #[test]
     fn encodes_base64() {
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn validates_extended_image_headers_and_rejects_svg_gif_or_spoofed_files() {
+        let temp = TempDir::new();
+
+        // SVG and GIF must be rejected by extension.
+        let svg = temp.path().join("vector.svg");
+        let gif = temp.path().join("anim.gif");
+        fs::write(&svg, b"<svg></svg>").unwrap();
+        fs::write(&gif, b"GIF89a").unwrap();
+        assert_eq!(
+            inspect_icon_path(&svg).unwrap_err().code,
+            ErrorCode::InvalidImage
+        );
+        assert_eq!(
+            inspect_icon_path(&gif).unwrap_err().code,
+            ErrorCode::InvalidImage
+        );
+
+        // Spoofed extension with PNG bytes under .jpg must fail JPEG magic check.
+        let fake_jpg = temp.path().join("spoofed.jpg");
+        fs::write(&fake_jpg, TINY_PNG).unwrap();
+        assert_eq!(
+            inspect_icon_path(&fake_jpg).unwrap_err().code,
+            ErrorCode::InvalidImage
+        );
+
+        let valid_jpg = temp.path().join("photo.jpeg");
+        fs::write(&valid_jpg, [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        assert_eq!(inspect_icon_path(&valid_jpg).unwrap().format, "jpeg");
+
+        let valid_webp = temp.path().join("pic.webp");
+        fs::write(&valid_webp, b"RIFF\x1a\x00\x00\x00WEBPVP8L").unwrap();
+        assert_eq!(inspect_icon_path(&valid_webp).unwrap().format, "webp");
+
+        let valid_heic = temp.path().join("shot.heic");
+        fs::write(&valid_heic, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic").unwrap();
+        assert_eq!(inspect_icon_path(&valid_heic).unwrap().format, "heic");
+
+        let bad_heic = temp.path().join("bad.heic");
+        fs::write(&bad_heic, b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00isom").unwrap();
+        assert_eq!(
+            inspect_icon_path(&bad_heic).unwrap_err().code,
+            ErrorCode::InvalidImage
+        );
+
+        let valid_tiff = temp.path().join("scan.tif");
+        fs::write(&valid_tiff, b"II*\0\x08\x00\x00\x00").unwrap();
+        assert_eq!(inspect_icon_path(&valid_tiff).unwrap().format, "tiff");
     }
 }

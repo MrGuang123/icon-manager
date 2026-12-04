@@ -9,19 +9,33 @@ use time::format_description::well_known::Rfc3339;
 
 use crate::catalog::{LEGACY_SELF_BUNDLE_ID, SELF_BUNDLE_ID};
 use crate::error::{AppError, ErrorCode};
-use crate::icon::{decode_icon_bytes, decode_png_bytes, preview_png_bytes};
+use crate::icon::{decode_icon_bytes, decode_png_bytes, decode_source_icon_bytes, preview_png_bytes};
 use crate::model::{
-    DockDisplayMode, DockRingStyle, IconConfig, IconEntry, KeyOrbitTheme,
-    MAX_SNIPPET_CONTENT_CHARS, MAX_SNIPPET_TAG_CHARS, MAX_SNIPPET_TITLE_CHARS, SnippetEntry,
-    empty_config, new_id, parse_config, validate_config,
+    DockDisplayMode, DockRingStyle, IconConfig, IconEntry, KeyOrbitDuration, KeyOrbitFilterMode,
+    KeyOrbitFontSize, KeyOrbitTheme, MAX_SNIPPET_CONTENT_CHARS, MAX_SNIPPET_TAG_CHARS,
+    MAX_SNIPPET_TITLE_CHARS, SnippetEntry, empty_config, new_id, parse_config, validate_config,
 };
 use crate::selection::inspect_icon_path;
-use crate::thumbnail::THUMBNAIL_SIZE;
+use crate::thumbnail::{
+    THUMBNAIL_SIZE, convert_image_to_managed_png, faithful_preview_from_bytes,
+    inspect_cached_faithful_preview,
+};
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const ICONS_DIR_NAME: &str = "icons";
 const THUMBS_DIR_NAME: &str = "thumbs";
+const PREVIEWS_DIR_NAME: &str = "previews";
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyOrbitPreferencesUpdate {
+    pub filter_mode: Option<KeyOrbitFilterMode>,
+    pub excluded_bundle_ids: Option<Vec<String>>,
+    pub font_size: Option<KeyOrbitFontSize>,
+    pub duration: Option<KeyOrbitDuration>,
+    pub combine_shortcuts: Option<bool>,
+    pub combine_repeats: Option<bool>,
+}
 pub struct IconStore {
     root: PathBuf,
 }
@@ -80,6 +94,51 @@ impl IconStore {
             self.save(&config)?;
         }
         Ok(())
+    }
+
+    pub fn update_key_orbit_preferences(
+        &self,
+        patch: KeyOrbitPreferencesUpdate,
+    ) -> Result<IconConfig, AppError> {
+        let mut config = self.load()?;
+        if let Some(filter_mode) = patch.filter_mode {
+            config.key_orbit_filter_mode = filter_mode;
+        }
+        if let Some(excluded) = patch.excluded_bundle_ids {
+            let mut deduped = Vec::with_capacity(excluded.len());
+            for item in excluded {
+                let trimmed = item.trim().to_string();
+                if trimmed.is_empty()
+                    || trimmed.contains('/')
+                    || trimmed.contains('\0')
+                    || trimmed.chars().any(char::is_control)
+                    || trimmed.chars().count() > 128
+                {
+                    return Err(AppError::new(
+                        ErrorCode::ConfigInvalid,
+                        "排除应用的 Bundle Identifier 无效。",
+                    ));
+                }
+                if !deduped.iter().any(|existing| existing == &trimmed) {
+                    deduped.push(trimmed);
+                }
+            }
+            config.key_orbit_excluded_bundle_ids = deduped;
+        }
+        if let Some(font_size) = patch.font_size {
+            config.key_orbit_font_size = font_size;
+        }
+        if let Some(duration) = patch.duration {
+            config.key_orbit_duration = duration;
+        }
+        if let Some(combine_shortcuts) = patch.combine_shortcuts {
+            config.key_orbit_combine_shortcuts = combine_shortcuts;
+        }
+        if let Some(combine_repeats) = patch.combine_repeats {
+            config.key_orbit_combine_repeats = combine_repeats;
+        }
+        self.save(&config)?;
+        Ok(config)
     }
 
     pub fn set_fullscreen_overlay(&self, enabled: bool) -> Result<(), AppError> {
@@ -183,34 +242,77 @@ impl IconStore {
         display_name: Option<&str>,
     ) -> Result<IconEntry, AppError> {
         let inspected = inspect_icon_path(source)?;
-        let bytes = fs::read(&inspected.path)?;
-        if bytes.len() as u64 != inspected.size_bytes {
+        let raw_bytes = fs::read(&inspected.path)?;
+        if raw_bytes.len() as u64 != inspected.size_bytes {
             return Err(AppError::new(
                 ErrorCode::InvalidImage,
                 "图标文件在读取时发生了变化，请重新选择。",
             ));
         }
-        decode_icon_bytes(&bytes)?;
+        decode_source_icon_bytes(inspected.format, &raw_bytes)?;
+        let (stored_ext, stored_bytes) = if inspected.format == "png" || inspected.format == "icns"
+        {
+            (inspected.format, raw_bytes)
+        } else {
+            let (converted, _, _) = convert_image_to_managed_png(&raw_bytes)?;
+            ("png", converted)
+        };
 
         let id = new_id();
-        let stored_file_name = format!("{id}.{}", inspected.format);
+        let stored_file_name = format!("{id}.{stored_ext}");
         let destination = self.managed_icon_path(&stored_file_name)?;
         {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&destination)?;
-            file.write_all(&bytes)?;
+            file.write_all(&stored_bytes)?;
             file.sync_all()?;
         }
 
-        if let Ok(thumb) = preview_png_bytes(&bytes) {
+        if let Ok(thumb) = preview_png_bytes(&stored_bytes) {
             let _ = self.write_thumbnail(&stored_file_name, &thumb);
+        }
+        if let Ok(faithful) = faithful_preview_from_bytes(&stored_bytes, THUMBNAIL_SIZE) {
+            let _ = self.write_faithful_preview(&stored_file_name, &faithful.png_bytes);
         }
 
         Ok(IconEntry {
             id,
             name: display_name_from(display_name.unwrap_or(&inspected.file_name)),
+            stored_file_name,
+            created_at: now_rfc3339()?,
+        })
+    }
+
+    pub fn import_generated_png(
+        &self,
+        png_bytes: &[u8],
+        display_name: &str,
+    ) -> Result<IconEntry, AppError> {
+        decode_png_bytes(png_bytes)?;
+        let id = new_id();
+        let stored_file_name = format!("{id}.png");
+        let destination = self.managed_icon_path(&stored_file_name)?;
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)?;
+            file.write_all(png_bytes)?;
+            file.sync_all()?;
+        }
+
+        if let Ok(thumb) = preview_png_bytes(png_bytes) {
+            let _ = self.write_thumbnail(&stored_file_name, &thumb);
+        }
+        if let Ok(faithful) = faithful_preview_from_bytes(png_bytes, THUMBNAIL_SIZE) {
+            let _ = self.write_faithful_preview(&stored_file_name, &faithful.png_bytes);
+        }
+
+        Ok(IconEntry {
+            id,
+            name: display_name_from(display_name),
             stored_file_name,
             created_at: now_rfc3339()?,
         })
@@ -236,6 +338,11 @@ impl IconStore {
             && fs::symlink_metadata(&thumb_path).is_ok_and(|meta| meta.file_type().is_file())
         {
             let _ = fs::remove_file(&thumb_path);
+        }
+        if let Ok(preview_path) = self.managed_preview_path(stored_file_name)
+            && fs::symlink_metadata(&preview_path).is_ok_and(|meta| meta.file_type().is_file())
+        {
+            let _ = fs::remove_file(&preview_path);
         }
         Ok(())
     }
@@ -267,6 +374,26 @@ impl IconStore {
         Ok(thumb)
     }
 
+    pub fn read_or_generate_faithful_preview(
+        &self,
+        stored_file_name: &str,
+    ) -> Result<(Vec<u8>, f64), AppError> {
+        let icon_path = self.icon_file(stored_file_name)?;
+        let preview_path = self.managed_preview_path(stored_file_name)?;
+        if fs::symlink_metadata(&preview_path).is_ok_and(|meta| meta.file_type().is_file())
+            && let Ok(cached) = fs::read(&preview_path)
+            && let Some(content_ratio) = inspect_cached_faithful_preview(&cached)
+        {
+            return Ok((cached, content_ratio));
+        }
+
+        let original = fs::read(&icon_path)?;
+        decode_icon_bytes(&original)?;
+        let preview = faithful_preview_from_bytes(&original, THUMBNAIL_SIZE)?;
+        let _ = self.write_faithful_preview(stored_file_name, &preview.png_bytes);
+        Ok((preview.png_bytes, preview.content_ratio))
+    }
+
     fn config_path(&self) -> PathBuf {
         self.root.join(CONFIG_FILE_NAME)
     }
@@ -279,19 +406,35 @@ impl IconStore {
         self.icons_dir().join(THUMBS_DIR_NAME)
     }
 
+    fn previews_dir(&self) -> PathBuf {
+        self.icons_dir().join(PREVIEWS_DIR_NAME)
+    }
+
     fn managed_thumb_path(&self, stored_file_name: &str) -> Result<PathBuf, AppError> {
+        self.managed_cache_path(&self.thumbs_dir(), stored_file_name, "缩略图")
+    }
+
+    fn managed_preview_path(&self, stored_file_name: &str) -> Result<PathBuf, AppError> {
+        self.managed_cache_path(&self.previews_dir(), stored_file_name, "预览图")
+    }
+
+    fn managed_cache_path(
+        &self,
+        cache_dir: &Path,
+        stored_file_name: &str,
+        label: &str,
+    ) -> Result<PathBuf, AppError> {
         if !is_managed_icon_name(stored_file_name) {
             return Err(AppError::new(
                 ErrorCode::InvalidImage,
                 "只能处理本工具生成的图标文件名。",
             ));
         }
-        let thumbs_dir = self.thumbs_dir();
-        let path = thumbs_dir.join(format!("{stored_file_name}.png"));
-        if path.parent() != Some(thumbs_dir.as_path()) {
+        let path = cache_dir.join(format!("{stored_file_name}.png"));
+        if path.parent() != Some(cache_dir) {
             return Err(AppError::new(
                 ErrorCode::InvalidImage,
-                "缩略图路径超出了本工具的数据目录。",
+                format!("{label}路径超出了本工具的数据目录。"),
             ));
         }
         Ok(path)
@@ -299,9 +442,22 @@ impl IconStore {
 
     fn write_thumbnail(&self, stored_file_name: &str, bytes: &[u8]) -> Result<(), AppError> {
         let thumb_path = self.managed_thumb_path(stored_file_name)?;
-        let thumbs_dir = self.thumbs_dir();
-        fs::create_dir_all(&thumbs_dir)?;
-        let temporary = thumbs_dir.join(format!(".{}.tmp", new_id()));
+        self.write_cached_png(&self.thumbs_dir(), &thumb_path, bytes)
+    }
+
+    fn write_faithful_preview(&self, stored_file_name: &str, bytes: &[u8]) -> Result<(), AppError> {
+        let preview_path = self.managed_preview_path(stored_file_name)?;
+        self.write_cached_png(&self.previews_dir(), &preview_path, bytes)
+    }
+
+    fn write_cached_png(
+        &self,
+        cache_dir: &Path,
+        destination: &Path,
+        bytes: &[u8],
+    ) -> Result<(), AppError> {
+        fs::create_dir_all(cache_dir)?;
+        let temporary = cache_dir.join(format!(".{}.tmp", new_id()));
         let write_result = (|| -> Result<(), AppError> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -315,7 +471,7 @@ impl IconStore {
             let _ = fs::remove_file(&temporary);
             return Err(error);
         }
-        if let Err(error) = fs::rename(&temporary, &thumb_path) {
+        if let Err(error) = fs::rename(&temporary, destination) {
             let _ = fs::remove_file(&temporary);
             return Err(error.into());
         }
@@ -391,6 +547,11 @@ fn migrate_legacy_store(root: &Path) -> Result<(), AppError> {
         copy_legacy_icons(
             &legacy_icons.join(THUMBS_DIR_NAME),
             &icons.join(THUMBS_DIR_NAME),
+            |name| name.strip_suffix(".png").is_some_and(is_managed_icon_name),
+        )?;
+        copy_legacy_icons(
+            &legacy_icons.join(PREVIEWS_DIR_NAME),
+            &icons.join(PREVIEWS_DIR_NAME),
             |name| name.strip_suffix(".png").is_some_and(is_managed_icon_name),
         )?;
     }
@@ -624,6 +785,12 @@ mod tests {
             dock_display_mode: crate::model::DockDisplayMode::default(),
             dock_ring_style: crate::model::DockRingStyle::default(),
             key_orbit_theme: KeyOrbitTheme::default(),
+            key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+            key_orbit_excluded_bundle_ids: Vec::new(),
+            key_orbit_font_size: KeyOrbitFontSize::default(),
+            key_orbit_duration: KeyOrbitDuration::default(),
+            key_orbit_combine_shortcuts: false,
+            key_orbit_combine_repeats: false,
             fullscreen_overlay: true,
             snippets: Vec::new(),
             apps: vec![AppEntry {
@@ -636,6 +803,7 @@ mod tests {
                 selected_icon_id: Some(icon.id.clone()),
                 last_applied_icon_id: None,
                 last_applied_at: None,
+                last_applied_app_version: None,
             }],
         }
     }
@@ -857,6 +1025,95 @@ mod tests {
     }
 
     #[test]
+    fn caches_rebuilds_and_deletes_faithful_previews_without_modifying_original() {
+        let root = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let source = write_png(&root.0.join("faithful-source.png"));
+        let imported = store.import_icon(&source, Some("Faithful")).unwrap();
+
+        let preview_path = store
+            .icons_dir()
+            .join("previews")
+            .join(format!("{}.png", imported.stored_file_name));
+        assert!(preview_path.is_file());
+        let (cached, ratio) = store
+            .read_or_generate_faithful_preview(&imported.stored_file_name)
+            .unwrap();
+        assert!(is_valid_cached_thumbnail(&cached));
+        assert!((0.0..=1.0).contains(&ratio));
+
+        fs::remove_file(&preview_path).unwrap();
+        let (rebuilt, rebuilt_ratio) = store
+            .read_or_generate_faithful_preview(&imported.stored_file_name)
+            .unwrap();
+        assert!(preview_path.is_file());
+        assert!(is_valid_cached_thumbnail(&rebuilt));
+        assert!((rebuilt_ratio - ratio).abs() < 1e-6);
+
+        fs::write(&preview_path, b"corrupt").unwrap();
+        let (repaired, _) = store
+            .read_or_generate_faithful_preview(&imported.stored_file_name)
+            .unwrap();
+        assert!(is_valid_cached_thumbnail(&repaired));
+        assert!(is_valid_cached_thumbnail(&fs::read(&preview_path).unwrap()));
+
+        store.delete_icon(&imported.stored_file_name).unwrap();
+        assert!(!preview_path.exists());
+    }
+
+    #[test]
+    fn imports_jpeg_as_png_without_modifying_source_and_rejects_spoofed_jpeg() {
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSCalibratedRGBColorSpace};
+        use objc2_foundation::{NSDictionary, NSSize};
+
+        let root = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                64,
+                40,
+                8,
+                4,
+                true,
+                false,
+                NSCalibratedRGBColorSpace,
+                64 * 4,
+                32,
+            )
+        }
+        .unwrap();
+        bitmap.setSize(NSSize::new(64.0, 40.0));
+        let jpeg_data = unsafe {
+            bitmap.representationUsingType_properties(NSBitmapImageFileType::JPEG, &NSDictionary::new())
+        }
+        .unwrap()
+        .to_vec();
+
+        let jpeg_path = root.0.join("sample.jpg");
+        fs::write(&jpeg_path, &jpeg_data).unwrap();
+        let imported = store.import_icon(&jpeg_path, None).unwrap();
+        assert!(imported.stored_file_name.ends_with(".png"));
+        assert_eq!(imported.name, "sample");
+        assert_eq!(fs::read(&jpeg_path).unwrap(), jpeg_data);
+
+        let stored_png = fs::read(store.icon_file(&imported.stored_file_name).unwrap()).unwrap();
+        assert!(stored_png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+        let width = u32::from_be_bytes(stored_png[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(stored_png[20..24].try_into().unwrap());
+        assert_eq!((width, height), (64, 64));
+
+        let spoofed = root.0.join("fake.jpg");
+        fs::write(&spoofed, TINY_PNG).unwrap();
+        assert_eq!(
+            store.import_icon(&spoofed, None).unwrap_err().code,
+            ErrorCode::InvalidImage
+        );
+    }
+
+    #[test]
     fn pre_release_schemas_normalize_to_v1_and_preserve_mode_position_and_apps() {
         let root = TempDir::new();
         let store = IconStore::open(&root.0).unwrap();
@@ -1071,6 +1328,60 @@ mod tests {
             ErrorCode::ConfigInvalid
         );
         assert_eq!(fs::read(store.config_path()).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn key_orbit_preferences_persist_and_reject_invalid_bundle_ids() {
+        let root = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let source = write_png(&root.0.join("prefs.png"));
+        let config = config_with(store.import_icon(&source, None).unwrap());
+        store.save(&config).unwrap();
+
+        let saved = store
+            .update_key_orbit_preferences(KeyOrbitPreferencesUpdate {
+                filter_mode: Some(KeyOrbitFilterMode::ShortcutsAndFunction),
+                excluded_bundle_ids: Some(vec![
+                    " com.1password.1password ".to_string(),
+                    "com.tencent.xinWeChat".to_string(),
+                    "com.1password.1password".to_string(),
+                ]),
+                font_size: Some(KeyOrbitFontSize::Large),
+                duration: Some(KeyOrbitDuration::Long),
+                combine_shortcuts: Some(true),
+                combine_repeats: Some(true),
+            })
+            .unwrap();
+        assert_eq!(
+            saved.key_orbit_filter_mode,
+            KeyOrbitFilterMode::ShortcutsAndFunction
+        );
+        assert_eq!(
+            saved.key_orbit_excluded_bundle_ids,
+            vec!["com.1password.1password", "com.tencent.xinWeChat"]
+        );
+        assert_eq!(saved.key_orbit_font_size, KeyOrbitFontSize::Large);
+        assert_eq!(saved.key_orbit_duration, KeyOrbitDuration::Long);
+        assert!(saved.key_orbit_combine_shortcuts);
+        assert!(saved.key_orbit_combine_repeats);
+
+        let reloaded = IconStore::open(&root.0).unwrap().load().unwrap();
+        assert_eq!(reloaded, saved);
+
+        assert_eq!(
+            store
+                .update_key_orbit_preferences(KeyOrbitPreferencesUpdate {
+                    filter_mode: None,
+                    excluded_bundle_ids: Some(vec!["bad/bundle".to_string()]),
+                    font_size: None,
+                    duration: None,
+                    combine_shortcuts: None,
+                    combine_repeats: None,
+                })
+                .unwrap_err()
+                .code,
+            ErrorCode::ConfigInvalid
+        );
     }
 
     fn write_png(path: &Path) -> PathBuf {

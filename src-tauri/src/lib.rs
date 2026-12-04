@@ -16,9 +16,11 @@ mod thumbnail;
 mod updater;
 
 use catalog::{
-    add_managed_icon, apply_all_managed_icons, apply_managed_icon, create_managed_app,
-    delete_managed_app, describe_managed_app, list_builtin_icons, list_managed_apps,
-    managed_app_system_icon, managed_icon_preview, restore_managed_icon, select_managed_icon,
+    add_managed_icon, apply_all_managed_icons, apply_managed_icon, check_managed_app_versions,
+    create_managed_app, delete_managed_app, delete_managed_icon, describe_managed_app,
+    dismiss_app_update_notice, list_builtin_icons, list_managed_apps, managed_app_system_icon,
+    managed_icon_faithful_preview, managed_icon_large_preview, managed_icon_preview,
+    normalize_managed_icon, rename_managed_icon, restore_managed_icon, select_managed_icon,
     update_managed_app,
 };
 use icon::inspect_icon;
@@ -77,6 +79,7 @@ pub fn run() {
             key_orbit_window::get_key_orbit_status,
             key_orbit_window::set_key_orbit_enabled,
             key_orbit_window::set_key_orbit_theme,
+            key_orbit_window::update_key_orbit_preferences,
             key_orbit_window::set_key_orbit_focus_ring,
             key_orbit_window::open_input_monitoring_settings,
             key_orbit_window::key_orbit_ready,
@@ -93,12 +96,19 @@ pub fn run() {
             update_managed_app,
             delete_managed_app,
             managed_icon_preview,
+            managed_icon_faithful_preview,
+            managed_icon_large_preview,
+            normalize_managed_icon,
             managed_app_system_icon,
             select_managed_icon,
             add_managed_icon,
+            rename_managed_icon,
+            delete_managed_icon,
             apply_managed_icon,
             apply_all_managed_icons,
-            restore_managed_icon
+            restore_managed_icon,
+            check_managed_app_versions,
+            dismiss_app_update_notice
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

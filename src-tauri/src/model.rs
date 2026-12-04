@@ -51,6 +51,8 @@ pub struct AppEntry {
     pub selected_icon_id: Option<String>,
     pub last_applied_icon_id: Option<String>,
     pub last_applied_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_applied_app_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,52 @@ pub enum KeyOrbitTheme {
     Aurora,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyOrbitFilterMode {
+    #[default]
+    All,
+    ShortcutsAndFunction,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyOrbitFontSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl KeyOrbitFontSize {
+    pub fn scale(self) -> f64 {
+        match self {
+            Self::Small => 0.85,
+            Self::Medium => 1.0,
+            Self::Large => 1.2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeyOrbitDuration {
+    Short,
+    #[default]
+    Medium,
+    Long,
+}
+
+impl KeyOrbitDuration {
+    pub fn lifetime_ms(self) -> u64 {
+        match self {
+            Self::Short => 1500,
+            Self::Medium => 2000,
+            Self::Long => 3000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnippetEntry {
@@ -115,6 +163,18 @@ pub struct IconConfig {
     pub dock_ring_style: DockRingStyle,
     #[serde(default)]
     pub key_orbit_theme: KeyOrbitTheme,
+    #[serde(default)]
+    pub key_orbit_filter_mode: KeyOrbitFilterMode,
+    #[serde(default)]
+    pub key_orbit_excluded_bundle_ids: Vec<String>,
+    #[serde(default)]
+    pub key_orbit_font_size: KeyOrbitFontSize,
+    #[serde(default)]
+    pub key_orbit_duration: KeyOrbitDuration,
+    #[serde(default)]
+    pub key_orbit_combine_shortcuts: bool,
+    #[serde(default)]
+    pub key_orbit_combine_repeats: bool,
     #[serde(default = "default_fullscreen_overlay")]
     pub fullscreen_overlay: bool,
     #[serde(default)]
@@ -133,6 +193,12 @@ pub fn empty_config() -> IconConfig {
         dock_display_mode: DockDisplayMode::default(),
         dock_ring_style: DockRingStyle::default(),
         key_orbit_theme: KeyOrbitTheme::default(),
+        key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+        key_orbit_excluded_bundle_ids: Vec::new(),
+        key_orbit_font_size: KeyOrbitFontSize::default(),
+        key_orbit_duration: KeyOrbitDuration::default(),
+        key_orbit_combine_shortcuts: false,
+        key_orbit_combine_repeats: false,
         fullscreen_overlay: true,
         snippets: Vec::new(),
     }
@@ -197,6 +263,26 @@ pub fn validate_config(config: &IconConfig) -> Result<(), ConfigError> {
         remember_id(&mut seen_ids, &snippet.id)?;
         validate_snippet(snippet)?;
     }
+    validate_excluded_bundle_ids(&config.key_orbit_excluded_bundle_ids)?;
+    Ok(())
+}
+
+pub fn validate_excluded_bundle_ids(bundle_ids: &[String]) -> Result<(), ConfigError> {
+    if bundle_ids.len() > 100 {
+        return Err(ConfigError::invalid("排除应用列表最多支持 100 项。"));
+    }
+    for bundle_id in bundle_ids {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty()
+            || trimmed != bundle_id
+            || bundle_id.contains('/')
+            || bundle_id.contains('\0')
+            || bundle_id.chars().any(char::is_control)
+            || trimmed.chars().count() > 128
+        {
+            return Err(ConfigError::invalid("排除应用的 Bundle Identifier 无效。"));
+        }
+    }
     Ok(())
 }
 
@@ -213,6 +299,15 @@ fn validate_app(app: &AppEntry, seen_ids: &mut Vec<String>) -> Result<(), Config
         }
     }
     validate_optional_time(&app.last_applied_at, "lastAppliedAt")?;
+    if let Some(version) = &app.last_applied_app_version {
+        let trimmed = version.trim();
+        if trimmed.is_empty()
+            || version.chars().any(char::is_control)
+            || trimmed.chars().count() > 128
+        {
+            return Err(ConfigError::invalid("lastAppliedAppVersion 无效。"));
+        }
+    }
 
     for icon in &app.icons {
         remember_id(seen_ids, &icon.id)?;
@@ -368,6 +463,7 @@ mod tests {
             selected_icon_id: None,
             last_applied_icon_id: None,
             last_applied_at: None,
+            last_applied_app_version: None,
         }
     }
 
@@ -394,6 +490,12 @@ mod tests {
             dock_display_mode: DockDisplayMode::default(),
             dock_ring_style: DockRingStyle::default(),
             key_orbit_theme: KeyOrbitTheme::default(),
+            key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+            key_orbit_excluded_bundle_ids: Vec::new(),
+            key_orbit_font_size: KeyOrbitFontSize::default(),
+            key_orbit_duration: KeyOrbitDuration::default(),
+            key_orbit_combine_shortcuts: false,
+            key_orbit_combine_repeats: false,
             fullscreen_overlay: true,
             snippets: Vec::new(),
         }
@@ -497,6 +599,12 @@ mod tests {
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
             key_orbit_theme: KeyOrbitTheme::default(),
+            key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+            key_orbit_excluded_bundle_ids: Vec::new(),
+            key_orbit_font_size: KeyOrbitFontSize::default(),
+            key_orbit_duration: KeyOrbitDuration::default(),
+            key_orbit_combine_shortcuts: false,
+            key_orbit_combine_repeats: false,
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };
@@ -518,6 +626,12 @@ mod tests {
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
             key_orbit_theme: KeyOrbitTheme::default(),
+            key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+            key_orbit_excluded_bundle_ids: Vec::new(),
+            key_orbit_font_size: KeyOrbitFontSize::default(),
+            key_orbit_duration: KeyOrbitDuration::default(),
+            key_orbit_combine_shortcuts: false,
+            key_orbit_combine_repeats: false,
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };
@@ -530,6 +644,12 @@ mod tests {
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
             key_orbit_theme: KeyOrbitTheme::default(),
+            key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+            key_orbit_excluded_bundle_ids: Vec::new(),
+            key_orbit_font_size: KeyOrbitFontSize::default(),
+            key_orbit_duration: KeyOrbitDuration::default(),
+            key_orbit_combine_shortcuts: false,
+            key_orbit_combine_repeats: false,
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };
@@ -544,6 +664,12 @@ mod tests {
             dock_display_mode: DockDisplayMode::Dock,
             dock_ring_style: DockRingStyle::Astrolabe,
             key_orbit_theme: KeyOrbitTheme::default(),
+            key_orbit_filter_mode: KeyOrbitFilterMode::default(),
+            key_orbit_excluded_bundle_ids: Vec::new(),
+            key_orbit_font_size: KeyOrbitFontSize::default(),
+            key_orbit_duration: KeyOrbitDuration::default(),
+            key_orbit_combine_shortcuts: false,
+            key_orbit_combine_repeats: false,
             fullscreen_overlay: true,
             snippets: Vec::new(),
         };

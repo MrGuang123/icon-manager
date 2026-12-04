@@ -3,14 +3,23 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { useEffect, useId, useImperativeHandle, useRef, useState, type CSSProperties, type Ref } from "react";
 import { DeveloperTools } from "./DeveloperTools";
 import { IconSettings, type IconSettingsHandle } from "./IconSettings";
-import { catalogError } from "./catalog";
+import { catalogError, pickManagedApp } from "./catalog";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { FeedbackBanner } from "./components/FeedbackBanner";
 import { XIcon } from "./components/Icons";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import type { FocusTimerController } from "./hooks/useFocusTimer";
 import { KEY_ORBIT_THEMES } from "./key-orbit-themes";
-import type { AppEntry, DockDisplayMode, DockRingStyle, KeyOrbitTheme } from "./types/models";
+import type {
+  AppEntry,
+  DockDisplayMode,
+  DockRingStyle,
+  KeyOrbitDuration,
+  KeyOrbitFilterMode,
+  KeyOrbitFontSize,
+  KeyOrbitStatus,
+  KeyOrbitTheme,
+} from "./types/models";
 import { formatByteProgress } from "./utils/updaterState";
 
 export type SettingsTab = "icons" | "tools" | "general";
@@ -23,10 +32,13 @@ export type DockSettingsHandle = {
   selectTab: (tab: SettingsTab) => void;
 };
 
-type KeyOrbitStatusPayload = {
-  enabled: boolean;
-  permissionGranted: boolean;
-  theme: KeyOrbitTheme;
+type KeyOrbitPreferencesPatch = {
+  filterMode?: KeyOrbitFilterMode;
+  excludedBundleIds?: string[];
+  fontSize?: KeyOrbitFontSize;
+  duration?: KeyOrbitDuration;
+  combineShortcuts?: boolean;
+  combineRepeats?: boolean;
 };
 
 type DockSettingsProps = {
@@ -38,13 +50,11 @@ type DockSettingsProps = {
   reload: () => Promise<void>;
   initialTab?: SettingsTab;
   focus: FocusTimerController;
-  keyOrbitEnabled: boolean;
-  keyOrbitPermissionGranted: boolean;
-  keyOrbitTheme: KeyOrbitTheme;
+  keyOrbitStatus: KeyOrbitStatus;
   keyOrbitNotice: string | null;
   onClearKeyOrbitNotice: () => void;
-  onRefreshKeyOrbitStatus: () => Promise<KeyOrbitStatusPayload | null>;
-  onKeyOrbitStatusChanged: (status: KeyOrbitStatusPayload) => void;
+  onRefreshKeyOrbitStatus: () => Promise<KeyOrbitStatus | null>;
+  onKeyOrbitStatusChanged: (status: KeyOrbitStatus) => void;
   mode: DockDisplayMode;
   onModeChanged: (mode: DockDisplayMode) => void;
   ringStyle: DockRingStyle;
@@ -81,9 +91,7 @@ export function DockSettings({
   reload,
   initialTab = "icons",
   focus,
-  keyOrbitEnabled,
-  keyOrbitPermissionGranted,
-  keyOrbitTheme,
+  keyOrbitStatus,
   keyOrbitNotice,
   onClearKeyOrbitNotice,
   onRefreshKeyOrbitStatus,
@@ -111,6 +119,18 @@ export function DockSettings({
   const [checkingKeyOrbitPermission, setCheckingKeyOrbitPermission] = useState(false);
   const [restartingForPermission, setRestartingForPermission] = useState(false);
   const [keyOrbitError, setKeyOrbitError] = useState<string | null>(null);
+  const {
+    enabled: keyOrbitEnabled,
+    permissionGranted: keyOrbitPermissionGranted,
+    theme: keyOrbitTheme,
+    filterMode: keyOrbitFilterMode,
+    excludedBundleIds: keyOrbitExcludedBundleIds,
+    fontSize: keyOrbitFontSize,
+    duration: keyOrbitDuration,
+    combineShortcuts: keyOrbitCombineShortcuts,
+    combineRepeats: keyOrbitCombineRepeats,
+  } = keyOrbitStatus;
+  const [savingKeyOrbitPrefs, setSavingKeyOrbitPrefs] = useState(false);
   const updater = useAppUpdater();
   const management = useRef<IconSettingsHandle>(null);
   const iconsTab = useRef<HTMLButtonElement>(null);
@@ -146,6 +166,7 @@ export function DockSettings({
       || savingFullscreenOverlay
       || savingKeyOrbit
       || savingKeyOrbitTheme
+      || savingKeyOrbitPrefs
       || restartingForPermission
       || updater.phase === "downloading"
       || management.current?.canLeave() === false
@@ -221,7 +242,7 @@ export function DockSettings({
     setKeyOrbitError(null);
     onClearKeyOrbitNotice();
     try {
-      const status = await invoke<KeyOrbitStatusPayload>("set_key_orbit_enabled", {
+      const status = await invoke<KeyOrbitStatus>("set_key_orbit_enabled", {
         enabled: next,
       });
       onKeyOrbitStatusChanged(status);
@@ -239,7 +260,7 @@ export function DockSettings({
     setKeyOrbitError(null);
     onClearKeyOrbitNotice();
     try {
-      const status = await invoke<KeyOrbitStatusPayload>("set_key_orbit_theme", {
+      const status = await invoke<KeyOrbitStatus>("set_key_orbit_theme", {
         theme: next,
       });
       onKeyOrbitStatusChanged(status);
@@ -248,6 +269,51 @@ export function DockSettings({
     } finally {
       setSavingKeyOrbitTheme(false);
     }
+  }
+
+  async function updateKeyOrbitPreferences(patch: KeyOrbitPreferencesPatch) {
+    if (savingKeyOrbitPrefs) return;
+    setSavingKeyOrbitPrefs(true);
+    setKeyOrbitError(null);
+    onClearKeyOrbitNotice();
+    try {
+      const status = await invoke<KeyOrbitStatus>("update_key_orbit_preferences", {
+        preferences: patch,
+      });
+      onKeyOrbitStatusChanged(status);
+    } catch (error) {
+      setKeyOrbitError(catalogError(error).message);
+    } finally {
+      setSavingKeyOrbitPrefs(false);
+    }
+  }
+
+  async function addExcludedApp() {
+    if (savingKeyOrbitPrefs) return;
+    setKeyOrbitError(null);
+    onClearKeyOrbitNotice();
+    try {
+      const selected = await pickManagedApp();
+      if (!selected) return;
+      if (!selected.bundleId) {
+        setKeyOrbitError(`「${selected.name}」没有 Bundle Identifier，无法加入排除名单。`);
+        return;
+      }
+      if (keyOrbitExcludedBundleIds.includes(selected.bundleId)) {
+        return;
+      }
+      await updateKeyOrbitPreferences({
+        excludedBundleIds: [...keyOrbitExcludedBundleIds, selected.bundleId],
+      });
+    } catch (error) {
+      setKeyOrbitError(catalogError(error).message);
+    }
+  }
+
+  async function removeExcludedApp(bundleId: string) {
+    await updateKeyOrbitPreferences({
+      excludedBundleIds: keyOrbitExcludedBundleIds.filter((item) => item !== bundleId),
+    });
   }
 
   async function openInputMonitoringSettings() {
@@ -394,10 +460,16 @@ export function DockSettings({
                 <span>
                   <strong>在悬浮球周围实时显示键盘按键</strong>
                   <span>
-                    仅使用 macOS「输入监控」只读权限（不申请辅助功能），密码框自动静默且不记录日志。悬浮球圆环展开时按键会自动收起圆环。
+                    仅使用 macOS「输入监控」只读权限（不申请辅助功能），密码框自动静默并显示锁形提示（不记录输入内容）；切换系统输入源时显示当前中/英/日/韩标识（注：拼音输入法内用 Shift 切换中英文属于输入法内部状态，不触发系统输入源变更；中文打字时显示原始按键而非候选词）。仅在悬浮球收起时显示，横条程序坞模式下不显示；悬浮球圆环展开时按键会自动收起圆环。
                   </span>
                 </span>
               </label>
+
+              {mode !== "ball" && keyOrbitEnabled && (
+                <p className="dock-key-orbit-mode-note">
+                  当前为横条模式，切换到悬浮球后显示按键。
+                </p>
+              )}
 
               <div className="dock-key-orbit-section-label">按键配色预设</div>
               <div
@@ -440,6 +512,141 @@ export function DockSettings({
                   );
                 })}
               </div>
+
+              <div className="dock-key-orbit-section-label">显示范围</div>
+              <div className="dock-key-orbit-segmented" role="radiogroup" aria-label="按键显示范围">
+                {([
+                  ["all", "全部按键"],
+                  ["shortcutsAndFunction", "仅快捷键与功能键"],
+                ] as const).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={keyOrbitFilterMode === value}
+                    disabled={savingKeyOrbitPrefs}
+                    className={keyOrbitFilterMode === value ? "is-active" : ""}
+                    onClick={() => void updateKeyOrbitPreferences({ filterMode: value })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="dock-key-orbit-row-grid">
+                <div>
+                  <div className="dock-key-orbit-section-label">字号与轨道</div>
+                  <div className="dock-key-orbit-segmented" role="radiogroup" aria-label="按键字号">
+                    {([
+                      ["small", "小"],
+                      ["medium", "中"],
+                      ["large", "大"],
+                    ] as const).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={keyOrbitFontSize === value}
+                        disabled={savingKeyOrbitPrefs}
+                        className={keyOrbitFontSize === value ? "is-active" : ""}
+                        onClick={() => void updateKeyOrbitPreferences({ fontSize: value })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="dock-key-orbit-section-label">停留时长</div>
+                  <div className="dock-key-orbit-segmented" role="radiogroup" aria-label="按键停留时长">
+                    {([
+                      ["short", "1.5 秒"],
+                      ["medium", "2 秒"],
+                      ["long", "3 秒"],
+                    ] as const).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        role="radio"
+                        aria-checked={keyOrbitDuration === value}
+                        disabled={savingKeyOrbitPrefs}
+                        className={keyOrbitDuration === value ? "is-active" : ""}
+                        onClick={() => void updateKeyOrbitPreferences({ duration: value })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="dock-key-orbit-exclude-head">
+                <div className="dock-key-orbit-section-label">合并显示（可选，默认关闭）</div>
+              </div>
+              <label className="dock-mode-option dock-mode-toggle">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={keyOrbitCombineShortcuts}
+                  disabled={savingKeyOrbitPrefs}
+                  onChange={(event) =>
+                    void updateKeyOrbitPreferences({ combineShortcuts: event.target.checked })
+                  }
+                />
+                <span>
+                  <strong>快捷键合并为整体（如 ⌘C）</strong>
+                  <span>开启后，修饰键与主键按 ⌃⌥⇧⌘ 顺序合并为单颗胶囊展示；单独轻点修饰键时仍单独显示。</span>
+                </span>
+              </label>
+              <label className="dock-mode-option dock-mode-toggle">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  checked={keyOrbitCombineRepeats}
+                  disabled={savingKeyOrbitPrefs}
+                  onChange={(event) =>
+                    void updateKeyOrbitPreferences({ combineRepeats: event.target.checked })
+                  }
+                />
+                <span>
+                  <strong>连按同键合并计数（如 ×3）</strong>
+                  <span>开启后，600ms 内连续按下同一按键时直接递增 ×N 徽标并延长停留，不再重复排满轨道。</span>
+                </span>
+              </label>
+
+              <div className="dock-key-orbit-exclude-head">
+                <div className="dock-key-orbit-section-label">排除应用（在这些应用前景打字时不显示）</div>
+                <button
+                  type="button"
+                  className="dock-updater-btn"
+                  disabled={savingKeyOrbitPrefs}
+                  onClick={() => void addExcludedApp()}
+                >
+                  添加排除应用
+                </button>
+              </div>
+              {keyOrbitExcludedBundleIds.length > 0 ? (
+                <div className="dock-key-orbit-excluded-list">
+                  {keyOrbitExcludedBundleIds.map((bundleId) => {
+                    const matchedApp = apps.find((item) => item.bundleId === bundleId);
+                    return (
+                      <span key={bundleId} className="dock-key-orbit-excluded-chip">
+                        <span>{matchedApp ? `${matchedApp.name} (${bundleId})` : bundleId}</span>
+                        <button
+                          type="button"
+                          aria-label={`移除排除应用 ${bundleId}`}
+                          disabled={savingKeyOrbitPrefs}
+                          onClick={() => void removeExcludedApp(bundleId)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="dock-field-hint">尚未添加排除应用。密码框会自动静默，无需手动排除。</p>
+              )}
 
               <div className="dock-key-orbit-meta">
                 <span

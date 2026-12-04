@@ -6,23 +6,25 @@ import { DEFAULT_DOCK_METRICS } from "./dock-layout";
 import {
   computeMistOpacity,
   currentGlyphDistance,
+  FUNCTION_KEY_GLYPHS,
   glyphDeparture,
   glyphMotionTrail,
   GLYPH_LIFETIME_MS,
+  inferGlyphKind,
   makeOrbitTrack,
   maxOrbitArcDistance,
   MAX_ORBIT_GLYPHS,
   MIST_FADE_MS,
   MODIFIER_GLYPHS,
-  ORBIT_IDLE_FADE_MS,
-  ORBIT_IDLE_MS,
+  orbitTimings,
   pointOnOrbitAtDistance,
   pushOrbitGlyph,
   resumeMistStart,
-  SPECIAL_GLYPHS,
+  splitComboGlyph,
   startIdleRetirement,
   trimGlyphsToTrack,
   visibleGlyphs,
+  type GlyphKind,
   type KeyOrbitLayout,
   type OrbitGlyph,
   type OrbitTrack,
@@ -47,6 +49,8 @@ type OrbitLight = { id: number; modifier: boolean };
 type RenderedGlyph = {
   id: number;
   glyph: string;
+  kind: GlyphKind;
+  count: number;
   x: number;
   y: number;
   depth: number;
@@ -56,6 +60,7 @@ type RenderedGlyph = {
   blur: number;
   entering: boolean;
   special: boolean;
+  fnKey: boolean;
   modifier: boolean;
 };
 
@@ -68,7 +73,7 @@ type OrbitFrame = {
   glyphs: RenderedGlyph[];
 };
 
-type GlyphEvent = { glyph: string; ageMs: number; seq: number };
+type GlyphEvent = { glyph: string; kind?: GlyphKind; ageMs: number; seq: number };
 
 const OrbitMistSvg = memo(function OrbitMistSvg({
   name,
@@ -203,11 +208,31 @@ function glyphStyle(glyph: RenderedGlyph, theme: KeyOrbitThemePreset): CSSProper
     "--orbit-glyph-base": glyphTint(...palette.base, depth),
     "--orbit-glyph-glint": modifier ? theme.modifierGlint : theme.textGlint,
     "--orbit-glyph-halo": glyphTint(...palette.halo, depth, 0.14 + 0.24 * depth + 0.16 * shine),
+    "--orbit-combo-mod-ink": glyphTint(...theme.modifier.ink, depth),
   };
   if (blur > 0.04) {
     style["--orbit-glyph-blur"] = `${blur}px`;
   }
   return style as CSSProperties;
+}
+
+function LockBadgeIcon() {
+  return (
+    <span className="key-orbit-lock-pill" title="安全输入已保护">
+      <svg
+        className="key-orbit-lock-svg"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <rect x="5" y="11" width="14" height="10" rx="2.5" />
+        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+      </svg>
+    </span>
+  );
 }
 
 function GlyphLayer({
@@ -226,13 +251,34 @@ function GlyphLayer({
         const className = [
           "key-orbit-glyph",
           glyph.special ? "is-special" : "",
+          glyph.fnKey ? "is-fn" : "",
           glyph.modifier ? "is-modifier" : "",
+          glyph.kind === "combo" ? "is-combo" : "",
+          glyph.kind === "lock" ? "is-lock" : "",
+          glyph.kind === "ime" ? "is-ime" : "",
           glyph.entering ? "is-entering" : "",
           glyph.blur > 0.04 ? "is-departing" : "",
         ].filter(Boolean).join(" ");
+        const combo = glyph.kind === "combo" ? splitComboGlyph(glyph.glyph) : null;
         return (
           <span key={glyph.id} className={className} style={glyphStyle(glyph, theme)}>
-            <span className="key-orbit-glyph-ink">{glyph.glyph}</span>
+            {glyph.kind === "lock" ? (
+              <LockBadgeIcon />
+            ) : combo ? (
+              <span className="key-orbit-combo-pill">
+                <span className="key-orbit-combo-mods">{combo.modifiers.join("")}</span>
+                <span className="key-orbit-combo-key">{combo.key}</span>
+              </span>
+            ) : glyph.kind === "ime" ? (
+              <span className="key-orbit-ime-pill">{glyph.glyph}</span>
+            ) : (
+              <span className="key-orbit-glyph-ink">{glyph.glyph}</span>
+            )}
+            {glyph.count > 1 && (
+              <span key={glyph.count} className="key-orbit-repeat-badge">
+                ×{glyph.count}
+              </span>
+            )}
           </span>
         );
       })}
@@ -276,10 +322,12 @@ export function KeyOrbit() {
     }
 
     function startIdleGlide(now: number) {
-      if (lastInputAt === null || now < lastInputAt + ORBIT_IDLE_MS) return;
-      const idleAt = lastInputAt + ORBIT_IDLE_MS;
-      glyphs = startIdleRetirement(glyphs, idleAt);
-      mistEndsAt = Math.min(mistEndsAt, idleAt + ORBIT_IDLE_FADE_MS);
+      if (lastInputAt === null) return;
+      const timings = orbitTimings(layout?.lifetimeMs ?? GLYPH_LIFETIME_MS);
+      if (now < lastInputAt + timings.idleMs) return;
+      const idleAt = lastInputAt + timings.idleMs;
+      glyphs = startIdleRetirement(glyphs, idleAt, timings.idleFadeMs);
+      mistEndsAt = Math.min(mistEndsAt, idleAt + timings.idleFadeMs);
       lastInputAt = null;
     }
 
@@ -314,9 +362,12 @@ export function KeyOrbit() {
         const enter = reducedMotion.matches ? 1 : Math.min(1, age / ENTER_MS);
         const fade = 1 - departure * departure * (3 - 2 * departure);
         const entryScale = 1 - 0.13 * (1 - enter) ** 3 + 0.035 * Math.sin(enter * Math.PI);
+        const effectiveKind = inferGlyphKind(item.glyph, item.kind);
         return {
           id: item.id,
           glyph: item.glyph,
+          kind: effectiveKind,
+          count: item.count ?? 1,
           ...point,
           depth,
           scale: (1 + 0.12 * depth) * entryScale,
@@ -324,8 +375,9 @@ export function KeyOrbit() {
           shine: 1 - Math.min(1, age / ORBIT_WAKE_MS),
           blur: reducedMotion.matches ? 0 : 0.95 * departure ** 2,
           entering: !reducedMotion.matches && age < ENTRY_SWEEP_MS,
-          special: SPECIAL_GLYPHS.has(item.glyph),
-          modifier: MODIFIER_GLYPHS.has(item.glyph),
+          special: effectiveKind === "action" || effectiveKind === "modifier",
+          fnKey: effectiveKind === "action" && FUNCTION_KEY_GLYPHS.has(item.glyph),
+          modifier: effectiveKind === "modifier",
         };
       });
 
@@ -334,7 +386,11 @@ export function KeyOrbit() {
         track: currentTrack,
         mistOpacity,
         lights: glyphs.slice(0, 4).filter((item) => now - item.bornAt < ORBIT_WAKE_MS)
-          .map((item) => ({ id: item.id, modifier: MODIFIER_GLYPHS.has(item.glyph) })),
+          .map((item) => ({
+            id: item.id,
+            modifier:
+              MODIFIER_GLYPHS.has(item.glyph) || item.kind === "modifier" || item.kind === "combo",
+          })),
         trails,
         glyphs: renderedGlyphs,
       });
@@ -382,10 +438,12 @@ export function KeyOrbit() {
           lastSeq = Math.max(lastSeq, payload.seq);
           const now = performance.now();
           const bornAt = now - payload.ageMs;
+          const timings = orbitTimings(layout.lifetimeMs ?? GLYPH_LIFETIME_MS);
+          const fontScale = layout.fontScale ?? 1;
           startIdleGlide(bornAt);
           mistStartedAt = resumeMistStart(now, mistStartedAt, mistEndsAt, MIST_FADE_MS);
           lastInputAt = lastInputAt === null ? bornAt : Math.max(lastInputAt, bornAt);
-          mistEndsAt = Math.max(mistEndsAt, bornAt + GLYPH_LIFETIME_MS);
+          mistEndsAt = Math.max(mistEndsAt, bornAt + timings.lifetimeMs);
           glyphs = pushOrbitGlyph(
             glyphs,
             ++id,
@@ -395,6 +453,12 @@ export function KeyOrbit() {
             reducedMotion.matches,
             bornAt,
             maxOrbitArcDistance(track),
+            {
+              timings,
+              fontScale,
+              kind: payload.kind,
+              combineRepeats: layout.combineRepeats ?? false,
+            },
           );
           requestPaint();
         }).then(retainSubscription),
@@ -440,6 +504,7 @@ export function KeyOrbit() {
         "--orbit-center-x": `${layout.centerX}px`,
         "--orbit-center-y": `${layout.centerY}px`,
         "--orbit-ball-radius": `${ballRadius}px`,
+        "--orbit-font-scale": layout.fontScale ?? 1,
         "--orbit-theme-wake-line": theme.wakeText.line,
         "--orbit-theme-wake-halo": theme.wakeText.halo,
         "--orbit-theme-mod-wake-line": theme.wakeModifier.line,

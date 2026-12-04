@@ -10,6 +10,11 @@ use objc2_foundation::{NSData, NSDictionary, NSPoint, NSRect, NSSize};
 use crate::error::{AppError, ErrorCode};
 
 pub(crate) const THUMBNAIL_SIZE: usize = 256;
+pub(crate) const LARGE_PREVIEW_SIZE: usize = 512;
+pub(crate) const NORMALIZED_ICON_SIZE: usize = 1024;
+const NORMALIZED_SUBJECT_RATIO: f64 = 0.83;
+const SQUIRCLE_RADIUS_RATIO: f64 = 0.2237;
+const SQUIRCLE_EXPONENT: f64 = 4.2;
 const RASTER_MAX_SIDE: usize = 512;
 const ALPHA_BBOX_THRESHOLD: u8 = 16;
 const MAX_BG_CLEAR_RATIO: f64 = 0.60;
@@ -22,27 +27,104 @@ pub(crate) struct RgbaImage {
     pub(crate) pixels: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct FaithfulPreview {
+    pub(crate) png_bytes: Vec<u8>,
+    pub(crate) content_ratio: f64,
+    pub(crate) is_opaque: bool,
+    pub(crate) original_width: usize,
+    pub(crate) original_height: usize,
+}
+
 pub(crate) fn thumbnail_png_from_bytes(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
-    let data = NSData::with_bytes(bytes);
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return Err(AppError::new(
-            ErrorCode::InvalidImage,
-            "系统无法解码这个图标。",
-        ));
-    };
+    let image = nsimage_from_bytes(bytes)?;
     thumbnail_png_from_nsimage(&image)
 }
 
 pub(crate) fn thumbnail_png_from_nsimage(image: &NSImage) -> Result<Vec<u8>, AppError> {
-    let raw = rasterize_nsimage(image)?;
+    let raw = rasterize_nsimage_with_max_side(image, RASTER_MAX_SIDE)?;
     let normalized = normalize_to_square_rgba(raw, THUMBNAIL_SIZE);
     encode_rgba_as_png(&normalized)
 }
 
-fn rasterize_nsimage(image: &NSImage) -> Result<RgbaImage, AppError> {
+pub(crate) fn faithful_preview_from_bytes(
+    bytes: &[u8],
+    target_size: usize,
+) -> Result<FaithfulPreview, AppError> {
+    let image = nsimage_from_bytes(bytes)?;
+    let (original_width, original_height) = best_pixel_dimensions(&image)
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidImage, "系统无法生成图标预览。"))?;
+    let raw = rasterize_nsimage_with_max_side(&image, target_size.max(RASTER_MAX_SIDE))?;
+    let opaque = is_opaque(&raw);
+    let square = faithful_square_rgba(&raw, target_size);
+    let content_ratio = compute_content_ratio(&square);
+    let png_bytes = encode_rgba_as_png(&square)?;
+    Ok(FaithfulPreview {
+        png_bytes,
+        content_ratio,
+        is_opaque: opaque,
+        original_width,
+        original_height,
+    })
+}
+
+pub(crate) fn faithful_preview_from_nsimage(
+    image: &NSImage,
+    target_size: usize,
+) -> Result<Vec<u8>, AppError> {
+    let raw = rasterize_nsimage_with_max_side(image, target_size.max(RASTER_MAX_SIDE))?;
+    let square = faithful_square_rgba(&raw, target_size);
+    encode_rgba_as_png(&square)
+}
+
+pub(crate) fn inspect_cached_faithful_preview(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 24 || !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    if width != THUMBNAIL_SIZE || height != THUMBNAIL_SIZE {
+        return None;
+    }
+    let image = nsimage_from_bytes(bytes).ok()?;
+    let raw = rasterize_nsimage_with_max_side(&image, THUMBNAIL_SIZE).ok()?;
+    if raw.width != THUMBNAIL_SIZE || raw.height != THUMBNAIL_SIZE {
+        return None;
+    }
+    Some(compute_content_ratio(&raw))
+}
+
+pub(crate) fn generate_normalized_icon_png(
+    bytes: &[u8],
+    apply_squircle: bool,
+) -> Result<Vec<u8>, AppError> {
+    let image = nsimage_from_bytes(bytes)?;
+    let raw = rasterize_nsimage_with_max_side(&image, NORMALIZED_ICON_SIZE)?;
+    let normalized = build_normalized_rgba(&raw, NORMALIZED_ICON_SIZE, apply_squircle);
+    encode_rgba_as_png(&normalized)
+}
+
+pub(crate) fn convert_image_to_managed_png(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize), AppError> {
+    let image = nsimage_from_bytes(bytes)?;
+    let (orig_w, orig_h) = best_pixel_dimensions(&image)
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidImage, "系统无法读取这张图片的尺寸。"))?;
+    let raw = rasterize_nsimage_with_max_side(&image, NORMALIZED_ICON_SIZE)?;
+    let side = raw.width.max(raw.height).max(1);
+    let square = center_on_transparent_square(&raw, side);
+    let png = encode_rgba_as_png(&square)?;
+    Ok((png, orig_w, orig_h))
+}
+
+fn nsimage_from_bytes(bytes: &[u8]) -> Result<objc2::rc::Retained<NSImage>, AppError> {
+    let data = NSData::with_bytes(bytes);
+    NSImage::initWithData(NSImage::alloc(), &data)
+        .ok_or_else(|| AppError::new(ErrorCode::InvalidImage, "系统无法解码这个图标。"))
+}
+
+fn rasterize_nsimage_with_max_side(image: &NSImage, max_side: usize) -> Result<RgbaImage, AppError> {
     let error = || AppError::new(ErrorCode::InvalidImage, "系统无法生成图标预览。");
     let (src_w, src_h) = best_pixel_dimensions(image).ok_or_else(error)?;
-    let (width, height) = fit_within(src_w, src_h, RASTER_MAX_SIDE);
+    let (width, height) = fit_within(src_w, src_h, max_side);
 
     let bitmap = allocate_rgba_bitmap(width, height).ok_or_else(error)?;
     bitmap.setSize(NSSize::new(width as f64, height as f64));
@@ -193,6 +275,165 @@ pub(crate) fn normalize_to_square_rgba(mut image: RgbaImage, target_size: usize)
     }
     let square = crop_and_pad_square(&image);
     resize_rgba(&square, target_size, target_size)
+}
+
+pub(crate) fn faithful_square_rgba(image: &RgbaImage, target_size: usize) -> RgbaImage {
+    let target = target_size.max(1);
+    let (scaled_w, scaled_h) = scale_longest_side_to(image.width, image.height, target);
+    let resized = resize_rgba(image, scaled_w, scaled_h);
+    center_on_transparent_square(&resized, target)
+}
+
+pub(crate) fn compute_content_ratio(image: &RgbaImage) -> f64 {
+    let Some((x0, y0, x1, y1)) = alpha_bounding_box(image) else {
+        return 0.0;
+    };
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    let canvas_side = image.width.max(image.height).max(1);
+    (bw.max(bh) as f64 / canvas_side as f64).clamp(0.0, 1.0)
+}
+
+pub(crate) fn build_normalized_rgba(
+    image: &RgbaImage,
+    target_size: usize,
+    apply_squircle: bool,
+) -> RgbaImage {
+    let cropped = match alpha_bounding_box(image) {
+        Some((x0, y0, x1, y1)) => slice_rgba(image, x0, y0, x1 - x0, y1 - y0),
+        None => image.clone(),
+    };
+    let target_subject = ((target_size as f64) * NORMALIZED_SUBJECT_RATIO)
+        .round()
+        .max(1.0) as usize;
+    let (dst_w, dst_h) = scale_longest_side_to(cropped.width, cropped.height, target_subject);
+    let mut resized = resize_rgba(&cropped, dst_w, dst_h);
+    if apply_squircle {
+        apply_squircle_mask(&mut resized);
+    }
+    center_on_transparent_square(&resized, target_size)
+}
+
+fn scale_longest_side_to(width: usize, height: usize, target_longest: usize) -> (usize, usize) {
+    let longest = width.max(height).max(1);
+    let scale = target_longest as f64 / longest as f64;
+    let w = (width as f64 * scale).round().max(1.0) as usize;
+    let h = (height as f64 * scale).round().max(1.0) as usize;
+    (w.min(target_longest), h.min(target_longest))
+}
+
+fn center_on_transparent_square(image: &RgbaImage, side: usize) -> RgbaImage {
+    if image.width == side && image.height == side {
+        return image.clone();
+    }
+    let mut out = vec![0u8; side * side * 4];
+    let offset_x = side.saturating_sub(image.width) / 2;
+    let offset_y = side.saturating_sub(image.height) / 2;
+    let copy_w = image.width.min(side);
+    let copy_h = image.height.min(side);
+    for dy in 0..copy_h {
+        let src_start = dy * image.width * 4;
+        let dst_start = ((offset_y + dy) * side + offset_x) * 4;
+        out[dst_start..dst_start + copy_w * 4]
+            .copy_from_slice(&image.pixels[src_start..src_start + copy_w * 4]);
+    }
+    RgbaImage {
+        width: side,
+        height: side,
+        pixels: out,
+    }
+}
+
+fn alpha_bounding_box(image: &RgbaImage) -> Option<(usize, usize, usize, usize)> {
+    let mut min_x = image.width;
+    let mut min_y = image.height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+
+    for y in 0..image.height {
+        let row = y * image.width;
+        for x in 0..image.width {
+            if image.pixels[(row + x) * 4 + 3] > ALPHA_BBOX_THRESHOLD {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    found.then_some((min_x, min_y, max_x, max_y))
+}
+
+fn slice_rgba(image: &RgbaImage, x0: usize, y0: usize, w: usize, h: usize) -> RgbaImage {
+    let mut out = vec![0u8; w * h * 4];
+    for dy in 0..h {
+        let src_start = ((y0 + dy) * image.width + x0) * 4;
+        let dst_start = dy * w * 4;
+        out[dst_start..dst_start + w * 4]
+            .copy_from_slice(&image.pixels[src_start..src_start + w * 4]);
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        pixels: out,
+    }
+}
+
+fn apply_squircle_mask(image: &mut RgbaImage) {
+    let w = image.width as f64;
+    let h = image.height as f64;
+    let radius = (image.width.min(image.height) as f64) * SQUIRCLE_RADIUS_RATIO;
+    if radius <= 1.0 {
+        return;
+    }
+    let cx_min = radius;
+    let cx_max = w - radius;
+    let cy_min = radius;
+    let cy_max = h - radius;
+
+    for y in 0..image.height {
+        let py = y as f64 + 0.5;
+        let dy = if py < cy_min {
+            cy_min - py
+        } else if py > cy_max {
+            py - cy_max
+        } else {
+            0.0
+        };
+        if dy <= 0.0 {
+            continue;
+        }
+        let row = y * image.width;
+        for x in 0..image.width {
+            let px = x as f64 + 0.5;
+            let dx = if px < cx_min {
+                cx_min - px
+            } else if px > cx_max {
+                px - cx_max
+            } else {
+                0.0
+            };
+            if dx <= 0.0 {
+                continue;
+            }
+            let u = ((dx / radius).powf(SQUIRCLE_EXPONENT)
+                + (dy / radius).powf(SQUIRCLE_EXPONENT))
+            .powf(1.0 / SQUIRCLE_EXPONENT);
+            let dist = (u - 1.0) * radius;
+            let factor = (0.5 - dist).clamp(0.0, 1.0);
+            if factor < 1.0 {
+                let p = (row + x) * 4;
+                let new_a = (f64::from(image.pixels[p + 3]) * factor).round() as u8;
+                if new_a == 0 {
+                    image.pixels[p..p + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    image.pixels[p + 3] = new_a;
+                }
+            }
+        }
+    }
 }
 
 fn is_opaque(image: &RgbaImage) -> bool {
@@ -625,6 +866,95 @@ mod tests {
         let width = u32::from_be_bytes(thumb[16..20].try_into().unwrap());
         let height = u32::from_be_bytes(thumb[20..24].try_into().unwrap());
         assert_eq!((width, height), (256, 256));
+    }
+
+    #[test]
+    fn faithful_preview_preserves_backdrop_and_computes_content_ratio() {
+        let mut full = filled(100, 100, [240, 240, 240, 255]);
+        fill_rect(&mut full, 20, 20, 80, 80, [30, 90, 200, 255]);
+        let faithful = faithful_square_rgba(&full, THUMBNAIL_SIZE);
+        assert_eq!(faithful.width, THUMBNAIL_SIZE);
+        assert_eq!(faithful.height, THUMBNAIL_SIZE);
+        // Must preserve opaque white/gray corners unlike tight-cropped dock thumbnails.
+        assert_eq!(faithful.pixels[0..4], [240, 240, 240, 255]);
+        assert!((compute_content_ratio(&faithful) - 1.0).abs() < 1e-6);
+
+        let mut small = filled(100, 100, [0, 0, 0, 0]);
+        fill_rect(&mut small, 25, 25, 75, 75, [200, 140, 40, 255]);
+        let padded = faithful_square_rgba(&small, THUMBNAIL_SIZE);
+        assert_eq!(padded.pixels[3], 0);
+        let ratio = compute_content_ratio(&padded);
+        assert!((ratio - 0.50).abs() < 0.03, "expected ~0.50, got {ratio}");
+    }
+
+    #[test]
+    fn normalized_icon_copy_places_subject_at_83_percent_and_applies_squircle() {
+        let source = filled(200, 200, [220, 170, 40, 255]);
+        let png = encode_rgba_as_png(&source).unwrap();
+        let normalized_bytes = generate_normalized_icon_png(&png, true).unwrap();
+        let width = u32::from_be_bytes(normalized_bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(normalized_bytes[20..24].try_into().unwrap());
+        assert_eq!((width, height), (1024, 1024));
+
+        let decoded = nsimage_from_bytes(&normalized_bytes).unwrap();
+        let rgba = rasterize_nsimage_with_max_side(&decoded, NORMALIZED_ICON_SIZE).unwrap();
+        let ratio = compute_content_ratio(&rgba);
+        assert!((ratio - 0.83).abs() < 0.02, "expected ~0.83, got {ratio}");
+        // Outer padding corner and squircle inner bounding-box corner must both be transparent.
+        assert_eq!(rgba.pixels[3], 0);
+        let inner_corner = (88 * 1024 + 88) * 4;
+        assert_eq!(rgba.pixels[inner_corner + 3], 0);
+        // Center remains opaque gold.
+        let center = (512 * 1024 + 512) * 4;
+        assert_eq!(rgba.pixels[center + 3], 255);
+    }
+
+    #[test]
+    fn converts_jpeg_tiff_and_webp_to_square_png_without_upscaling_or_cropping() {
+        // 1. Small non-square JPEG (120x80) must NOT upscale and must pad to 120x120 transparent square.
+        let small_bitmap = allocate_rgba_bitmap(120, 80).unwrap();
+        small_bitmap.setSize(NSSize::new(120.0, 80.0));
+        let ptr = small_bitmap.bitmapData();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, 120 * 80 * 4) };
+        for chunk in bytes.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&[200, 120, 40, 255]);
+        }
+        let jpeg_data = unsafe {
+            small_bitmap
+                .representationUsingType_properties(NSBitmapImageFileType::JPEG, &NSDictionary::new())
+        }
+        .unwrap();
+        let (converted_jpg, orig_w, orig_h) =
+            convert_image_to_managed_png(&jpeg_data.to_vec()).unwrap();
+        assert_eq!((orig_w, orig_h), (120, 80));
+        let jpg_w = u32::from_be_bytes(converted_jpg[16..20].try_into().unwrap());
+        let jpg_h = u32::from_be_bytes(converted_jpg[20..24].try_into().unwrap());
+        assert_eq!((jpg_w, jpg_h), (120, 120));
+
+        // 2. Oversized TIFF (1400x700) must downscale longest side to 1024 and pad to 1024x1024.
+        let large_bitmap = allocate_rgba_bitmap(1400, 700).unwrap();
+        large_bitmap.setSize(NSSize::new(1400.0, 700.0));
+        let tiff_data = unsafe {
+            large_bitmap
+                .representationUsingType_properties(NSBitmapImageFileType::TIFF, &NSDictionary::new())
+        }
+        .unwrap();
+        let (converted_tiff, tiff_orig_w, tiff_orig_h) =
+            convert_image_to_managed_png(&tiff_data.to_vec()).unwrap();
+        assert_eq!((tiff_orig_w, tiff_orig_h), (1400, 700));
+        let tiff_w = u32::from_be_bytes(converted_tiff[16..20].try_into().unwrap());
+        let tiff_h = u32::from_be_bytes(converted_tiff[20..24].try_into().unwrap());
+        assert_eq!((tiff_w, tiff_h), (1024, 1024));
+
+        // 3. Minimal valid 1x1 lossless VP8L WebP decodes through AppKit on macOS.
+        const TINY_WEBP: &[u8] = &[
+            b'R', b'I', b'F', b'F', 0x1A, 0x00, 0x00, 0x00, b'W', b'E', b'B', b'P', b'V', b'P',
+            b'8', b'L', 0x0D, 0x00, 0x00, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11,
+            0x11, 0x88, 0x88, 0xFE, 0x07, 0x00,
+        ];
+        let (converted_webp, webp_w, webp_h) = convert_image_to_managed_png(TINY_WEBP).unwrap();
+        assert_eq!((webp_w, webp_h), (1, 1));
+        assert!(converted_webp.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     }
 
     use std::path::Path;

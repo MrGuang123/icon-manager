@@ -13,12 +13,16 @@ use time::format_description::well_known::Rfc3339;
 use crate::builtin::matching_icons;
 use crate::error::{AppError, ErrorCode};
 use crate::icon::{
-    apply_self_icon, apply_validated_icon, clear_custom_icon, clear_self_icon, preview_png_bytes,
-    self_system_icon_png, sync_runtime_app_icon, system_icon_png,
+    apply_self_icon, apply_validated_icon, clear_custom_icon, clear_self_icon, decode_icon_bytes,
+    faithful_self_system_icon_png, faithful_system_icon_png, self_system_icon_png,
+    sync_runtime_app_icon, system_icon_png,
 };
 use crate::model::{AppEntry, IconConfig, IconEntry, new_id};
 use crate::selection::{base64_encode, current_app_bundle_path, inspect_app_path};
 use crate::storage::IconStore;
+use crate::thumbnail::{
+    LARGE_PREVIEW_SIZE, THUMBNAIL_SIZE, faithful_preview_from_bytes, generate_normalized_icon_png,
+};
 
 pub(crate) const SELF_APP_NAME: &str = "Icon Manager";
 pub(crate) const SELF_BUNDLE_ID: &str = "com.iconmanager.desktop";
@@ -48,6 +52,27 @@ pub struct IconPreview {
     pub icon_id: String,
     pub name: String,
     pub preview_data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaithfulIconPreview {
+    pub icon_id: String,
+    pub name: String,
+    pub preview_data_url: String,
+    pub content_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LargeIconPreview {
+    pub icon_id: String,
+    pub name: String,
+    pub preview_data_url: String,
+    pub content_ratio: f64,
+    pub is_opaque: bool,
+    pub width: usize,
+    pub height: usize,
 }
 
 fn open_store<R: Runtime>(app: &AppHandle<R>) -> Result<IconStore, AppError> {
@@ -164,6 +189,7 @@ pub(crate) fn ensure_self_entry(
         selected_icon_id: None,
         last_applied_icon_id: None,
         last_applied_at: None,
+        last_applied_app_version: None,
     };
     let imported_files: Vec<String> = entry
         .icons
@@ -243,6 +269,25 @@ pub fn add_managed_icon(
 }
 
 #[tauri::command]
+pub fn rename_managed_icon(
+    app: AppHandle,
+    app_id: String,
+    icon_id: String,
+    name: String,
+) -> Result<AppEntry, AppError> {
+    rename_icon(&open_store(&app)?, &app_id, &icon_id, &name)
+}
+
+#[tauri::command]
+pub fn delete_managed_icon(
+    app: AppHandle,
+    app_id: String,
+    icon_id: String,
+) -> Result<AppEntry, AppError> {
+    delete_single_icon(&open_store(&app)?, &app_id, &icon_id)
+}
+
+#[tauri::command]
 pub fn apply_managed_icon(
     app: AppHandle,
     app_id: String,
@@ -255,14 +300,40 @@ pub fn apply_managed_icon(
 }
 
 #[tauri::command]
-pub fn apply_all_managed_icons(app: AppHandle) -> Result<BatchApplyResult, AppError> {
+pub fn apply_all_managed_icons(
+    app: AppHandle,
+    app_ids: Option<Vec<String>>,
+) -> Result<BatchApplyResult, AppError> {
     let store = open_store(&app)?;
     let emitter = app.clone();
     let bundle = current_app_bundle_path();
-    apply_all_selected_icons_with_bundle(&store, bundle.as_deref(), |progress| {
+    apply_all_selected_icons_with_bundle(&store, bundle.as_deref(), app_ids.as_deref(), |progress| {
         use tauri::Emitter;
         let _ = emitter.emit("batch-apply-progress", &progress);
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppVersionStatus {
+    pub app_id: String,
+    pub last_applied_version: String,
+    pub current_version: Option<String>,
+    pub may_have_updated: bool,
+}
+
+#[tauri::command]
+pub fn check_managed_app_versions(app: AppHandle) -> Result<Vec<AppVersionStatus>, AppError> {
+    check_app_versions_with_bundle(&open_store(&app)?, current_app_bundle_path().as_deref())
+}
+
+#[tauri::command]
+pub fn dismiss_app_update_notice(app: AppHandle, app_id: String) -> Result<AppEntry, AppError> {
+    dismiss_update_notice_with_bundle(
+        &open_store(&app)?,
+        &app_id,
+        current_app_bundle_path().as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -283,23 +354,55 @@ pub fn managed_icon_preview(app: AppHandle, icon_id: String) -> Result<IconPrevi
 }
 
 #[tauri::command]
-pub fn managed_app_system_icon(app: AppHandle, app_id: String) -> Result<String, AppError> {
+pub fn managed_icon_faithful_preview(
+    app: AppHandle,
+    icon_id: String,
+) -> Result<FaithfulIconPreview, AppError> {
+    faithful_preview_icon(&open_store(&app)?, &icon_id)
+}
+
+#[tauri::command]
+pub fn managed_icon_large_preview(
+    app: AppHandle,
+    icon_id: String,
+) -> Result<LargeIconPreview, AppError> {
+    large_preview_icon(&open_store(&app)?, &icon_id)
+}
+
+#[tauri::command]
+pub fn normalize_managed_icon(
+    app: AppHandle,
+    app_id: String,
+    icon_id: String,
+    apply_squircle: bool,
+) -> Result<AppEntry, AppError> {
+    normalize_icon_copy(&open_store(&app)?, &app_id, &icon_id, apply_squircle)
+}
+
+#[tauri::command]
+pub fn managed_app_system_icon(
+    app: AppHandle,
+    app_id: String,
+    faithful: Option<bool>,
+) -> Result<String, AppError> {
     app_system_icon_with_bundle(
         &open_store(&app)?,
         &app_id,
         current_app_bundle_path().as_deref(),
+        faithful.unwrap_or(false),
     )
 }
 
 #[cfg(test)]
 fn app_system_icon(store: &IconStore, app_id: &str) -> Result<String, AppError> {
-    app_system_icon_with_bundle(store, app_id, None)
+    app_system_icon_with_bundle(store, app_id, None, false)
 }
 
 fn app_system_icon_with_bundle(
     store: &IconStore,
     app_id: &str,
     current_bundle: Option<&Path>,
+    faithful: bool,
 ) -> Result<String, AppError> {
     let config = store.load()?;
     let app = config
@@ -309,9 +412,12 @@ fn app_system_icon_with_bundle(
         .ok_or_else(|| AppError::new(ErrorCode::TargetNotFound, "找不到该应用。"))?;
     let png = if app.is_self {
         match current_bundle {
+            Some(bundle) if faithful => faithful_self_system_icon_png(bundle)?,
             Some(bundle) => self_system_icon_png(bundle)?,
             None => DEFAULT_SELF_ICON_PNG.to_vec(),
         }
+    } else if faithful {
+        faithful_system_icon_png(&app.app_path)?
     } else {
         system_icon_png(&app.app_path)?
     };
@@ -446,6 +552,7 @@ pub fn create_app_with_builtins(
         selected_icon_id,
         last_applied_icon_id: None,
         last_applied_at: None,
+        last_applied_app_version: None,
     };
     config.apps.push(entry.clone());
     if let Err(error) = store.save(&config) {
@@ -557,6 +664,11 @@ pub fn update_app(
     } else {
         None
     };
+    let last_applied_app_version = if last_applied_icon_id.is_some() && metadata.path == previous.app_path {
+        previous.last_applied_app_version.clone()
+    } else {
+        None
+    };
 
     config.apps[index] = AppEntry {
         id: previous.id,
@@ -568,6 +680,7 @@ pub fn update_app(
         selected_icon_id,
         last_applied_icon_id,
         last_applied_at,
+        last_applied_app_version,
     };
     let saved = config.apps[index].clone();
     if let Err(error) = store.save(&config) {
@@ -646,6 +759,73 @@ pub fn add_icon(
     Ok(saved)
 }
 
+pub fn rename_icon(
+    store: &IconStore,
+    app_id: &str,
+    icon_id: &str,
+    name: &str,
+) -> Result<AppEntry, AppError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(AppError::new(
+            ErrorCode::InvalidImage,
+            "图标名称不能为空或包含控制字符。",
+        ));
+    }
+    let next_name: String = trimmed.chars().take(40).collect();
+
+    let mut config = store.load()?;
+    let Some(app) = config.apps.iter_mut().find(|app| app.id == app_id) else {
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
+            "找不到要修改图标的应用。",
+        ));
+    };
+    let Some(icon) = app.icons.iter_mut().find(|icon| icon.id == icon_id) else {
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
+            "找不到要重命名的图标。",
+        ));
+    };
+    icon.name = next_name;
+    let saved = app.clone();
+    store.save(&config)?;
+    Ok(saved)
+}
+
+pub fn delete_single_icon(
+    store: &IconStore,
+    app_id: &str,
+    icon_id: &str,
+) -> Result<AppEntry, AppError> {
+    let mut config = store.load()?;
+    let Some(app) = config.apps.iter_mut().find(|app| app.id == app_id) else {
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
+            "找不到要删除图标的应用。",
+        ));
+    };
+    let Some(icon_index) = app.icons.iter().position(|icon| icon.id == icon_id) else {
+        return Err(AppError::new(
+            ErrorCode::TargetNotFound,
+            "找不到要删除的图标。",
+        ));
+    };
+    let removed = app.icons.remove(icon_index);
+    if app.selected_icon_id.as_deref() == Some(icon_id) {
+        app.selected_icon_id = app.icons.first().map(|icon| icon.id.clone());
+    }
+    if app.last_applied_icon_id.as_deref() == Some(icon_id) {
+        app.last_applied_icon_id = None;
+        app.last_applied_at = None;
+        app.last_applied_app_version = None;
+    }
+    let saved = app.clone();
+    store.save(&config)?;
+    let _ = store.delete_icon(&removed.stored_file_name);
+    Ok(saved)
+}
+
 #[cfg(test)]
 pub fn apply_selected_icon(
     store: &IconStore,
@@ -694,6 +874,8 @@ pub(crate) fn apply_selected_icon_with_bundle(
         }
         config.apps[index].last_applied_icon_id = Some(selected_id);
         config.apps[index].last_applied_at = Some(now_rfc3339()?);
+        config.apps[index].last_applied_app_version =
+            read_bundle_version(&bundle.join("Contents").join("Info.plist"));
         store.save(&config)?;
         return Ok(result);
     }
@@ -702,6 +884,11 @@ pub(crate) fn apply_selected_icon_with_bundle(
     let result = apply_validated_icon(&app.app_path, bytes)?;
     config.apps[index].last_applied_icon_id = Some(selected_id);
     config.apps[index].last_applied_at = Some(now_rfc3339()?);
+    config.apps[index].last_applied_app_version = read_bundle_version(
+        &PathBuf::from(&app.app_path)
+            .join("Contents")
+            .join("Info.plist"),
+    );
     store.save(&config)?;
     Ok(result)
 }
@@ -748,6 +935,7 @@ pub(crate) fn restore_default_icon_with_bundle(
     };
     config.apps[index].last_applied_icon_id = None;
     config.apps[index].last_applied_at = None;
+    config.apps[index].last_applied_app_version = None;
     store.save(&config)?;
     if config.apps[index].icons != saved_icons {
         return Err(AppError::new(
@@ -759,6 +947,8 @@ pub(crate) fn restore_default_icon_with_bundle(
 }
 
 static BATCH_APPLY_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_BATCH_SERIALIZE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -797,17 +987,22 @@ pub fn apply_all_selected_icons<F>(
 where
     F: FnMut(BatchProgress),
 {
-    apply_all_selected_icons_with_bundle(store, None, on_progress)
+    apply_all_selected_icons_with_bundle(store, None, None, on_progress)
 }
 
 pub(crate) fn apply_all_selected_icons_with_bundle<F>(
     store: &IconStore,
     current_bundle: Option<&Path>,
+    app_ids: Option<&[String]>,
     mut on_progress: F,
 ) -> Result<BatchApplyResult, AppError>
 where
     F: FnMut(BatchProgress),
 {
+    #[cfg(test)]
+    let _test_guard = TEST_BATCH_SERIALIZE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _batch_guard = match BATCH_APPLY_LOCK.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => {
@@ -815,7 +1010,33 @@ where
         }
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
-    let apps = store.load()?.apps;
+    let all_apps = store.load()?.apps;
+    let apps = if let Some(requested_ids) = app_ids {
+        if requested_ids.is_empty() {
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
+                "请至少选择一个要应用的应用。",
+            ));
+        }
+        let mut selected = Vec::with_capacity(requested_ids.len());
+        let mut seen = Vec::with_capacity(requested_ids.len());
+        for requested_id in requested_ids {
+            if seen.iter().any(|existing| existing == requested_id) {
+                continue;
+            }
+            let Some(app) = all_apps.iter().find(|entry| entry.id == *requested_id) else {
+                return Err(AppError::new(
+                    ErrorCode::TargetNotFound,
+                    "批量列表中包含未知或已删除的应用。",
+                ));
+            };
+            seen.push(requested_id.clone());
+            selected.push(app.clone());
+        }
+        selected
+    } else {
+        all_apps
+    };
     let total = apps.len();
     let mut items = Vec::with_capacity(total);
     for (index, app) in apps.iter().enumerate() {
@@ -879,20 +1100,105 @@ fn now_rfc3339() -> Result<String, AppError> {
 
 pub fn preview_icon(store: &IconStore, icon_id: &str) -> Result<IconPreview, AppError> {
     let config = store.load()?;
-    let Some(icon) = config
-        .apps
-        .iter()
-        .flat_map(|app| app.icons.iter())
-        .find(|icon| icon.id == icon_id)
-    else {
-        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要预览的图标。"));
-    };
+    let icon = find_icon(&config, icon_id)?;
     let preview = store.read_or_generate_thumbnail(&icon.stored_file_name)?;
     Ok(IconPreview {
         icon_id: icon.id.clone(),
         name: icon.name.clone(),
         preview_data_url: format!("data:image/png;base64,{}", base64_encode(&preview)),
     })
+}
+
+pub fn faithful_preview_icon(
+    store: &IconStore,
+    icon_id: &str,
+) -> Result<FaithfulIconPreview, AppError> {
+    let config = store.load()?;
+    let icon = find_icon(&config, icon_id)?;
+    let (preview, content_ratio) = store.read_or_generate_faithful_preview(&icon.stored_file_name)?;
+    Ok(FaithfulIconPreview {
+        icon_id: icon.id.clone(),
+        name: icon.name.clone(),
+        preview_data_url: format!("data:image/png;base64,{}", base64_encode(&preview)),
+        content_ratio,
+    })
+}
+
+pub fn large_preview_icon(store: &IconStore, icon_id: &str) -> Result<LargeIconPreview, AppError> {
+    let config = store.load()?;
+    let icon = find_icon(&config, icon_id)?;
+    let path = store.icon_file(&icon.stored_file_name)?;
+    let original = std::fs::read(&path)?;
+    decode_icon_bytes(&original)?;
+    let preview = faithful_preview_from_bytes(&original, LARGE_PREVIEW_SIZE)?;
+    Ok(LargeIconPreview {
+        icon_id: icon.id.clone(),
+        name: icon.name.clone(),
+        preview_data_url: format!(
+            "data:image/png;base64,{}",
+            base64_encode(&preview.png_bytes)
+        ),
+        content_ratio: preview.content_ratio,
+        is_opaque: preview.is_opaque,
+        width: preview.original_width,
+        height: preview.original_height,
+    })
+}
+
+pub fn normalize_icon_copy(
+    store: &IconStore,
+    app_id: &str,
+    icon_id: &str,
+    apply_squircle: bool,
+) -> Result<AppEntry, AppError> {
+    let mut config = store.load()?;
+    let Some(app_index) = config.apps.iter().position(|app| app.id == app_id) else {
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到这个应用。"));
+    };
+    let Some(icon_index) = config.apps[app_index]
+        .icons
+        .iter()
+        .position(|icon| icon.id == icon_id)
+    else {
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要规范化的图标。"));
+    };
+    let original_icon = config.apps[app_index].icons[icon_index].clone();
+    let original_bytes = std::fs::read(store.icon_file(&original_icon.stored_file_name)?)?;
+    decode_icon_bytes(&original_bytes)?;
+    let normalized_png = generate_normalized_icon_png(&original_bytes, apply_squircle)?;
+    let copy_name = normalized_copy_name(&original_icon.name);
+    let imported = store.import_generated_png(&normalized_png, &copy_name)?;
+    config.apps[app_index]
+        .icons
+        .insert(icon_index + 1, imported.clone());
+    let saved = config.apps[app_index].clone();
+    if let Err(error) = store.save(&config) {
+        let _ = store.delete_icon(&imported.stored_file_name);
+        return Err(error);
+    }
+    Ok(saved)
+}
+
+fn find_icon<'a>(config: &'a IconConfig, icon_id: &str) -> Result<&'a IconEntry, AppError> {
+    config
+        .apps
+        .iter()
+        .flat_map(|app| app.icons.iter())
+        .find(|icon| icon.id == icon_id)
+        .ok_or_else(|| AppError::new(ErrorCode::TargetNotFound, "找不到要预览的图标。"))
+}
+
+fn normalized_copy_name(original: &str) -> String {
+    const SUFFIX: &str = "（规范）";
+    let trimmed = original.trim();
+    let suffix_chars = SUFFIX.chars().count();
+    let max_prefix = 40usize.saturating_sub(suffix_chars);
+    let prefix: String = trimmed.chars().take(max_prefix).collect();
+    if prefix.is_empty() {
+        format!("图标{SUFFIX}")
+    } else {
+        format!("{prefix}{SUFFIX}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -925,11 +1231,15 @@ fn list_builtin_previews(
     let mut previews = Vec::new();
     for file in matching_icons(root, bundle_id)? {
         let bytes = std::fs::read(&file.path)?;
-        let preview = preview_png_bytes(&bytes)?;
+        decode_icon_bytes(&bytes)?;
+        let preview = faithful_preview_from_bytes(&bytes, THUMBNAIL_SIZE)?;
         previews.push(BuiltinIconPreview {
             name: file.name,
             format: file.format.to_string(),
-            preview_data_url: format!("data:image/png;base64,{}", base64_encode(&preview)),
+            preview_data_url: format!(
+                "data:image/png;base64,{}",
+                base64_encode(&preview.png_bytes)
+            ),
         });
     }
     Ok(previews)
@@ -1021,6 +1331,101 @@ fn read_bundle_metadata(plist_path: &Path) -> (Option<String>, Option<String>) {
         .or_else(|| plist_string(&dictionary, "CFBundleName"));
     let bundle_id = plist_string(&dictionary, "CFBundleIdentifier");
     (name, bundle_id)
+}
+
+#[allow(deprecated)]
+fn read_bundle_version(plist_path: &Path) -> Option<String> {
+    let path = plist_path.to_str()?;
+    let dictionary = unsafe {
+        NSDictionary::<NSString, NSObject>::dictionaryWithContentsOfFile(&NSString::from_str(path))
+    }?;
+    let short = plist_string(&dictionary, "CFBundleShortVersionString")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control));
+    let build = plist_string(&dictionary, "CFBundleVersion")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && !value.chars().any(char::is_control));
+    let combined = match (short, build) {
+        (Some(s), Some(b)) => format!("{s} ({b})"),
+        (Some(s), None) => s,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some(combined.chars().take(128).collect())
+}
+
+fn check_app_versions_with_bundle(
+    store: &IconStore,
+    current_bundle: Option<&Path>,
+) -> Result<Vec<AppVersionStatus>, AppError> {
+    let config = store.load()?;
+    let mut results = Vec::new();
+    for app in &config.apps {
+        if app.last_applied_icon_id.is_none() {
+            continue;
+        }
+        let Some(last_applied_version) = app.last_applied_app_version.as_ref() else {
+            continue;
+        };
+        let plist_path = if app.is_self {
+            let Some(bundle) = current_bundle else {
+                continue;
+            };
+            bundle.join("Contents").join("Info.plist")
+        } else {
+            PathBuf::from(&app.app_path)
+                .join("Contents")
+                .join("Info.plist")
+        };
+        let current_version = read_bundle_version(&plist_path);
+        let may_have_updated = current_version
+            .as_ref()
+            .is_some_and(|current| current != last_applied_version);
+        results.push(AppVersionStatus {
+            app_id: app.id.clone(),
+            last_applied_version: last_applied_version.clone(),
+            current_version,
+            may_have_updated,
+        });
+    }
+    Ok(results)
+}
+
+fn dismiss_update_notice_with_bundle(
+    store: &IconStore,
+    app_id: &str,
+    current_bundle: Option<&Path>,
+) -> Result<AppEntry, AppError> {
+    let mut config = store.load()?;
+    let Some(app) = config.apps.iter_mut().find(|entry| entry.id == app_id) else {
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到这个应用。"));
+    };
+    if app.last_applied_icon_id.is_none() {
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
+            "这个应用尚未应用过自定义图标。",
+        ));
+    }
+    let plist_path = if app.is_self {
+        let Some(bundle) = current_bundle else {
+            return Err(AppError::new(
+                ErrorCode::InvalidApp,
+                "开发模式下无法读取本应用安装包版本。",
+            ));
+        };
+        bundle.join("Contents").join("Info.plist")
+    } else {
+        PathBuf::from(&app.app_path)
+            .join("Contents")
+            .join("Info.plist")
+    };
+    if let Some(current_version) = read_bundle_version(&plist_path) {
+        app.last_applied_app_version = Some(current_version);
+        let saved = app.clone();
+        store.save(&config)?;
+        return Ok(saved);
+    }
+    Ok(app.clone())
 }
 
 fn plist_string(dictionary: &NSDictionary<NSString, NSObject>, key: &str) -> Option<String> {
@@ -1734,7 +2139,7 @@ mod tests {
         );
         assert!(list_apps(&store).unwrap()[0].last_applied_icon_id.is_none());
         assert!(
-            app_system_icon_with_bundle(&store, &self_id, None)
+            app_system_icon_with_bundle(&store, &self_id, None, false)
                 .unwrap()
                 .starts_with("data:image/png;base64,iVBOR")
         );
@@ -1753,7 +2158,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let batch_dev = apply_all_selected_icons_with_bundle(&store, None, |_| {}).unwrap();
+        let batch_dev = apply_all_selected_icons_with_bundle(&store, None, None, |_| {}).unwrap();
         assert_eq!(batch_dev.total, 2);
         assert_eq!(batch_dev.succeeded, 1);
         assert_eq!(batch_dev.skipped, 1);
@@ -1778,7 +2183,7 @@ mod tests {
         assert!(after_apply[0].last_applied_at.is_some());
         assert_eq!(fs::read(&plist_path).unwrap(), plist_before);
         assert!(
-            app_system_icon_with_bundle(&store, &self_id, Some(&self_bundle))
+            app_system_icon_with_bundle(&store, &self_id, Some(&self_bundle), false)
                 .unwrap()
                 .starts_with("data:image/png;base64,iVBOR")
         );
@@ -1790,5 +2195,216 @@ mod tests {
         assert!(after_restore[0].last_applied_at.is_none());
         assert_eq!(after_restore[0].icons.len(), 11);
         assert_eq!(fs::read(&plist_path).unwrap(), plist_before);
+    }
+
+    #[test]
+    fn faithful_large_preview_and_normalize_copy_preserve_original() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let app = write_app(&files.0, "Sample", "app.sample.test");
+        let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources/builtin-icons/GPT/五行流光终端图标.png");
+        let created = create_app(
+            &store,
+            &app,
+            &[IconDraft {
+                existing_id: None,
+                source_path: Some(builtin.to_str().unwrap().to_string()),
+                name: "GPT".to_string(),
+            }],
+        )
+        .unwrap();
+        let icon_id = created.icons[0].id.clone();
+
+        let faithful = faithful_preview_icon(&store, &icon_id).unwrap();
+        assert!(faithful.preview_data_url.starts_with("data:image/png;base64,"));
+        assert!(faithful.content_ratio > 0.7 && faithful.content_ratio <= 1.0);
+
+        let large = large_preview_icon(&store, &icon_id).unwrap();
+        assert!(large.preview_data_url.starts_with("data:image/png;base64,"));
+        assert!(large.width >= 512 && large.height >= 512);
+
+        let updated = normalize_icon_copy(&store, &created.id, &icon_id, true).unwrap();
+        assert_eq!(updated.icons.len(), 2);
+        assert_eq!(updated.icons[0].id, icon_id);
+        assert_eq!(updated.icons[1].name, "GPT（规范）");
+        assert!(
+            normalize_icon_copy(&store, &created.id, "99999999-9999-4999-8999-999999999999", false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rename_and_delete_single_icon_validate_ownership_and_update_pointers() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let app_a = write_app(&files.0, "Alpha", "app.alpha.test");
+        let app_b = write_app(&files.0, "Beta", "app.beta.test");
+        let png_1 = files.0.join("one.png");
+        let png_2 = files.0.join("two.png");
+        write_png(&png_1);
+        write_png(&png_2);
+
+        let a = create_app(
+            &store,
+            &app_a,
+            &[
+                IconDraft {
+                    existing_id: None,
+                    source_path: Some(png_1.to_str().unwrap().to_string()),
+                    name: "One".to_string(),
+                },
+                IconDraft {
+                    existing_id: None,
+                    source_path: Some(png_2.to_str().unwrap().to_string()),
+                    name: "Two".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        let b = create_app(&store, &app_b, &[]).unwrap();
+
+        // Cross-app icon access is rejected.
+        assert_eq!(
+            rename_icon(&store, &b.id, &a.icons[0].id, "Hijack")
+                .unwrap_err()
+                .code,
+            ErrorCode::TargetNotFound
+        );
+        assert_eq!(
+            delete_single_icon(&store, &b.id, &a.icons[0].id)
+                .unwrap_err()
+                .code,
+            ErrorCode::TargetNotFound
+        );
+
+        // Blank or control names are rejected.
+        assert_eq!(
+            rename_icon(&store, &a.id, &a.icons[0].id, "   ")
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidImage
+        );
+        let renamed = rename_icon(&store, &a.id, &a.icons[0].id, "  新名字  ").unwrap();
+        assert_eq!(renamed.icons[0].name, "新名字");
+
+        apply_selected_icon(&store, &a.id).unwrap();
+        let after_delete = delete_single_icon(&store, &a.id, &a.icons[0].id).unwrap();
+        assert_eq!(after_delete.icons.len(), 1);
+        assert_eq!(
+            after_delete.selected_icon_id.as_deref(),
+            Some(a.icons[1].id.as_str())
+        );
+        assert!(after_delete.last_applied_icon_id.is_none());
+        assert!(after_delete.last_applied_at.is_none());
+        assert!(store.icon_file(&a.icons[0].stored_file_name).is_err());
+
+        let empty_after = delete_single_icon(&store, &a.id, &a.icons[1].id).unwrap();
+        assert!(empty_after.icons.is_empty());
+        assert!(empty_after.selected_icon_id.is_none());
+    }
+
+    #[test]
+    fn app_version_check_detects_updates_supports_dismiss_and_filtered_batch_apply() {
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let app_a = write_app(&files.0, "AppA", "app.a.test");
+        let app_b = write_app(&files.0, "AppB", "app.b.test");
+        let plist_a = app_a.join("Contents").join("Info.plist");
+        fs::write(
+            &plist_a,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>AppA</string>
+<key>CFBundleIdentifier</key><string>app.a.test</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>10</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let png = files.0.join("icon.png");
+        write_png(&png);
+        let draft = IconDraft {
+            existing_id: None,
+            source_path: Some(png.to_str().unwrap().to_string()),
+            name: "Icon".to_string(),
+        };
+        let entry_a = create_app(&store, &app_a, std::slice::from_ref(&draft)).unwrap();
+        let entry_b = create_app(&store, &app_b, std::slice::from_ref(&draft)).unwrap();
+
+        // Apply only AppA first via filtered batch apply.
+        assert!(
+            apply_all_selected_icons_with_bundle(&store, None, Some(&[]), |_| {}).is_err()
+        );
+        assert_eq!(
+            apply_all_selected_icons_with_bundle(
+                &store,
+                None,
+                Some(&["99999999-9999-4999-8999-999999999999".to_string()]),
+                |_| {}
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::TargetNotFound
+        );
+        let batch = apply_all_selected_icons_with_bundle(
+            &store,
+            None,
+            Some(std::slice::from_ref(&entry_a.id)),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(batch.total, 1);
+        assert_eq!(batch.succeeded, 1);
+
+        let apps_after = list_apps(&store).unwrap();
+        assert_eq!(
+            apps_after[0].last_applied_app_version.as_deref(),
+            Some("1.0.0 (10)")
+        );
+        assert!(apps_after[1].last_applied_icon_id.is_none());
+
+        // Same version -> not updated.
+        let same = check_app_versions_with_bundle(&store, None).unwrap();
+        assert_eq!(same.len(), 1);
+        assert!(!same[0].may_have_updated);
+
+        // Simulated app upgrade in Info.plist -> flagged as may_have_updated.
+        fs::write(
+            &plist_a,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleDisplayName</key><string>AppA</string>
+<key>CFBundleIdentifier</key><string>app.a.test</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
+<key>CFBundleVersion</key><string>12</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let updated = check_app_versions_with_bundle(&store, None).unwrap();
+        assert!(updated[0].may_have_updated);
+        assert_eq!(updated[0].current_version.as_deref(), Some("1.1.0 (12)"));
+
+        // Dismiss updates recorded version without re-applying.
+        let dismissed = dismiss_update_notice_with_bundle(&store, &entry_a.id, None).unwrap();
+        assert_eq!(
+            dismissed.last_applied_app_version.as_deref(),
+            Some("1.1.0 (12)")
+        );
+        assert!(
+            !check_app_versions_with_bundle(&store, None).unwrap()[0].may_have_updated
+        );
+
+        // Missing version in Info.plist never causes false positive.
+        apply_selected_icon(&store, &entry_b.id).unwrap();
+        assert!(list_apps(&store).unwrap()[1].last_applied_app_version.is_none());
+
+        // Restoring default clears recorded version.
+        restore_default_icon(&store, &entry_a.id).unwrap();
+        assert!(list_apps(&store).unwrap()[0].last_applied_app_version.is_none());
     }
 }

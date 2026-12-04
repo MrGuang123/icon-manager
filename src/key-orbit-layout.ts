@@ -1,4 +1,6 @@
-import type { KeyOrbitTheme } from "./types/models";
+import type { KeyOrbitGlyphKind, KeyOrbitTheme } from "./types/models";
+
+export type GlyphKind = KeyOrbitGlyphKind;
 
 export type KeyOrbitLayout = {
   centerX: number;
@@ -8,6 +10,16 @@ export type KeyOrbitLayout = {
   visibleSlots: number;
   focusRingActive?: boolean;
   theme?: KeyOrbitTheme;
+  fontScale?: number;
+  lifetimeMs?: number;
+  combineRepeats?: boolean;
+};
+
+export type OrbitTimings = {
+  lifetimeMs: number;
+  fadeMs: number;
+  idleMs: number;
+  idleFadeMs: number;
 };
 
 export type OrbitTrail = {
@@ -36,6 +48,9 @@ export type OrbitTrack = {
 export type OrbitGlyph = {
   id: number;
   glyph: string;
+  kind?: GlyphKind;
+  count?: number;
+  countUpdatedAt?: number;
   bornAt: number;
   fadeAt: number;
   expiresAt: number;
@@ -45,18 +60,61 @@ export type OrbitGlyph = {
 };
 
 export const MAX_ORBIT_GLYPHS = 16;
+export const REPEAT_COMBINE_WINDOW_MS = 600;
 export const GLYPH_LIFETIME_MS = 2000;
 export const GLYPH_FADE_MS = 480;
 export const ORBIT_IDLE_MS = 1000;
 export const ORBIT_IDLE_FADE_MS = 680;
 export const MIST_FADE_MS = 180;
+
+export function orbitTimings(lifetimeMs = GLYPH_LIFETIME_MS): OrbitTimings {
+  const safeLifetime = Math.max(800, lifetimeMs);
+  return {
+    lifetimeMs: safeLifetime,
+    fadeMs: Math.round((safeLifetime * GLYPH_FADE_MS) / GLYPH_LIFETIME_MS),
+    idleMs: Math.round((safeLifetime * ORBIT_IDLE_MS) / GLYPH_LIFETIME_MS),
+    idleFadeMs: Math.round((safeLifetime * ORBIT_IDLE_FADE_MS) / GLYPH_LIFETIME_MS),
+  };
+}
 export const MODIFIER_GLYPHS = new Set(["⌘", "⇧", "⌥", "⌃", "⇪"]);
-export const ACTION_GLYPHS = new Set(["␣", "⏎", "⌫", "⇥", "⎋", "⌦", "←", "→", "↑", "↓"]);
+export const FUNCTION_KEY_GLYPHS = new Set([
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8",
+  "F9",
+  "F10",
+  "F11",
+  "F12",
+]);
+export const ACTION_GLYPHS = new Set([
+  "␣",
+  "⏎",
+  "⌫",
+  "⇥",
+  "⎋",
+  "⌦",
+  "↖",
+  "↘",
+  "⇞",
+  "⇟",
+  "←",
+  "→",
+  "↑",
+  "↓",
+  ...FUNCTION_KEY_GLYPHS,
+]);
 export const SPECIAL_GLYPHS = new Set([...MODIFIER_GLYPHS, ...ACTION_GLYPHS]);
 
 const NORMAL_HALF_SPAN = 10.5;
 const ACTION_HALF_SPAN = 16.5;
 const MODIFIER_HALF_SPAN = 21.5;
+const LOCK_HALF_SPAN = 18;
+const IME_HALF_SPAN = 17;
 const GLYPH_GAP = 3.0;
 const PUSH_DURATION_MS = 130;
 const ARC_FRACTION = 0.75;
@@ -65,14 +123,74 @@ const TRACK_SEGMENTS = 160;
 const QUARTER_SEGMENTS = TRACK_SEGMENTS / 4;
 const ENTRY_INDEX = TRACK_SEGMENTS - 6;
 
-export function glyphHalfSpan(glyph: string): number {
-  if (MODIFIER_GLYPHS.has(glyph)) return MODIFIER_HALF_SPAN;
-  if (ACTION_GLYPHS.has(glyph)) return ACTION_HALF_SPAN;
-  return NORMAL_HALF_SPAN;
+export function inferGlyphKind(glyph: string, kind?: GlyphKind): GlyphKind {
+  if (kind) return kind;
+  if (glyph === "__LOCK__") return "lock";
+  if (MODIFIER_GLYPHS.has(glyph)) return "modifier";
+  if (ACTION_GLYPHS.has(glyph)) return "action";
+  return "normal";
 }
 
-export function glyphPairStep(newerGlyph: string, olderGlyph: string): number {
-  return glyphHalfSpan(newerGlyph) + glyphHalfSpan(olderGlyph) + GLYPH_GAP;
+export function splitComboGlyph(glyph: string): { modifiers: string[]; key: string } {
+  const chars = Array.from(glyph);
+  const modifiers: string[] = [];
+  let index = 0;
+  while (index < chars.length - 1 && MODIFIER_GLYPHS.has(chars[index])) {
+    modifiers.push(chars[index]);
+    index += 1;
+  }
+  return {
+    modifiers,
+    key: chars.slice(index).join(""),
+  };
+}
+
+export function glyphHalfSpan(glyph: string, fontScale = 1, kind?: GlyphKind, count = 1): number {
+  const effectiveKind = inferGlyphKind(glyph, kind);
+  let base: number;
+  if (effectiveKind === "lock") {
+    base = LOCK_HALF_SPAN;
+  } else if (effectiveKind === "ime") {
+    base = IME_HALF_SPAN;
+  } else if (effectiveKind === "combo") {
+    const { modifiers, key } = splitComboGlyph(glyph);
+    const modWidth = modifiers.length * 12;
+    const keyWidth = key.length >= 3 ? 28 : key.length === 2 ? 20 : 14;
+    base = Math.max(24, Math.min(54, Math.ceil((modWidth + keyWidth + 18) / 2)));
+  } else if (MODIFIER_GLYPHS.has(glyph)) {
+    base = MODIFIER_HALF_SPAN;
+  } else if (FUNCTION_KEY_GLYPHS.has(glyph)) {
+    base = glyph.length >= 3 ? 24 : 19;
+  } else if (ACTION_GLYPHS.has(glyph)) {
+    base = ACTION_HALF_SPAN;
+  } else {
+    base = NORMAL_HALF_SPAN;
+  }
+  const badgeExtra = count > 1 ? (count >= 10 ? 14 : 11) : 0;
+  return (base + badgeExtra) * fontScale;
+}
+
+type GlyphSpanInput = string | Pick<OrbitGlyph, "glyph" | "kind" | "count">;
+
+function unwrapGlyphSpan(input: GlyphSpanInput): { glyph: string; kind?: GlyphKind; count: number } {
+  if (typeof input === "string") {
+    return { glyph: input, count: 1 };
+  }
+  return { glyph: input.glyph, kind: input.kind, count: input.count ?? 1 };
+}
+
+export function glyphPairStep(
+  newerGlyph: GlyphSpanInput,
+  olderGlyph: GlyphSpanInput,
+  fontScale = 1,
+): number {
+  const newer = unwrapGlyphSpan(newerGlyph);
+  const older = unwrapGlyphSpan(olderGlyph);
+  return (
+    glyphHalfSpan(newer.glyph, fontScale, newer.kind, newer.count) +
+    glyphHalfSpan(older.glyph, fontScale, older.kind, older.count) +
+    GLYPH_GAP * fontScale
+  );
 }
 
 export function maxOrbitArcDistance(track: OrbitTrack): number {
@@ -216,7 +334,8 @@ export function glyphMotionTrail(
     id: glyph.id,
     ...seg,
     opacity: baseOpacity * depthScale,
-    modifier: MODIFIER_GLYPHS.has(glyph.glyph),
+    modifier:
+      MODIFIER_GLYPHS.has(glyph.glyph) || glyph.kind === "modifier" || glyph.kind === "combo",
   };
 }
 
@@ -230,17 +349,28 @@ export function visibleGlyphs(glyphs: OrbitGlyph[], now: number): OrbitGlyph[] {
   return glyphs.filter((glyph) => now < glyph.expiresAt);
 }
 
-export function startIdleRetirement(glyphs: OrbitGlyph[], idleAt: number): OrbitGlyph[] {
+export function startIdleRetirement(
+  glyphs: OrbitGlyph[],
+  idleAt: number,
+  idleFadeMs = ORBIT_IDLE_FADE_MS,
+): OrbitGlyph[] {
   return glyphs.map((glyph) => ({
     ...glyph,
     fadeAt: Math.min(glyph.fadeAt, idleAt),
-    expiresAt: Math.min(glyph.expiresAt, idleAt + ORBIT_IDLE_FADE_MS),
+    expiresAt: Math.min(glyph.expiresAt, idleAt + idleFadeMs),
   }));
 }
 
 export function glyphDeparture(glyph: OrbitGlyph, now: number): number {
   return Math.min(1, Math.max(0, (now - glyph.fadeAt) / (glyph.expiresAt - glyph.fadeAt)));
 }
+
+export type PushOrbitOptions = {
+  timings?: OrbitTimings;
+  fontScale?: number;
+  kind?: GlyphKind;
+  combineRepeats?: boolean;
+};
 
 export function pushOrbitGlyph(
   previous: OrbitGlyph[],
@@ -251,25 +381,69 @@ export function pushOrbitGlyph(
   reducedMotion: boolean,
   bornAt = now,
   maxDistance = Number.POSITIVE_INFINITY,
+  options?: PushOrbitOptions,
 ): OrbitGlyph[] {
   if (capacity === 0) return [];
-  const next: OrbitGlyph[] = [
-    {
-      id,
-      glyph,
-      bornAt,
-      fadeAt: bornAt + GLYPH_LIFETIME_MS - GLYPH_FADE_MS,
-      expiresAt: bornAt + GLYPH_LIFETIME_MS,
-      fromDistance: 0,
-      distance: 0,
-      movedAt: now,
-    },
-  ];
-  let prevGlyph = glyph;
+  const timings = options?.timings ?? orbitTimings(GLYPH_LIFETIME_MS);
+  const fontScale = options?.fontScale ?? 1;
+  const effectiveKind = inferGlyphKind(glyph, options?.kind);
+  const active = visibleGlyphs(previous, now);
+
+  if (options?.combineRepeats && effectiveKind !== "lock" && effectiveKind !== "ime") {
+    const head = active[0];
+    if (
+      head &&
+      inferGlyphKind(head.glyph, head.kind) === effectiveKind &&
+      head.glyph === glyph &&
+      now < head.fadeAt &&
+      now - (head.countUpdatedAt ?? head.bornAt) <= REPEAT_COMBINE_WINDOW_MS
+    ) {
+      const updatedHead: OrbitGlyph = {
+        ...head,
+        kind: effectiveKind,
+        count: (head.count ?? 1) + 1,
+        countUpdatedAt: now,
+        fadeAt: now + timings.lifetimeMs - timings.fadeMs,
+        expiresAt: now + timings.lifetimeMs,
+      };
+      const next: OrbitGlyph[] = [updatedHead];
+      let prevItem: OrbitGlyph = updatedHead;
+      let nextDistance = 0;
+      for (const item of active.slice(1)) {
+        if (next.length >= capacity) break;
+        nextDistance += glyphPairStep(prevItem, item, fontScale);
+        if (nextDistance > maxDistance) break;
+        next.push({
+          ...item,
+          fromDistance: reducedMotion ? nextDistance : currentGlyphDistance(item, now),
+          distance: nextDistance,
+          movedAt: now,
+        });
+        prevItem = item;
+      }
+      return next;
+    }
+  }
+
+  const headItem: OrbitGlyph = {
+    id,
+    glyph,
+    kind: effectiveKind,
+    count: 1,
+    countUpdatedAt: bornAt,
+    bornAt,
+    fadeAt: bornAt + timings.lifetimeMs - timings.fadeMs,
+    expiresAt: bornAt + timings.lifetimeMs,
+    fromDistance: 0,
+    distance: 0,
+    movedAt: now,
+  };
+  const next: OrbitGlyph[] = [headItem];
+  let prevItem: OrbitGlyph = headItem;
   let nextDistance = 0;
-  for (const item of visibleGlyphs(previous, now)) {
+  for (const item of active) {
     if (next.length >= capacity) break;
-    nextDistance += glyphPairStep(prevGlyph, item.glyph);
+    nextDistance += glyphPairStep(prevItem, item, fontScale);
     if (nextDistance > maxDistance) break;
     next.push({
       ...item,
@@ -277,7 +451,7 @@ export function pushOrbitGlyph(
       distance: nextDistance,
       movedAt: now,
     });
-    prevGlyph = item.glyph;
+    prevItem = item;
   }
   return next;
 }

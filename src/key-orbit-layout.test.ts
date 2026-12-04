@@ -3,8 +3,11 @@ import {
   computeMistOpacity,
   currentGlyphDistance,
   glyphDeparture,
+  glyphHalfSpan,
   glyphMotionTrail,
   glyphPairStep,
+  FUNCTION_KEY_GLYPHS,
+  ACTION_GLYPHS,
   GLYPH_FADE_MS,
   GLYPH_LIFETIME_MS,
   makeOrbitTrack,
@@ -14,10 +17,13 @@ import {
   ORBIT_IDLE_FADE_MS,
   ORBIT_IDLE_MS,
   orbitArcSegmentPath,
+  orbitTimings,
   pointOnOrbit,
   pointOnOrbitAtDistance,
   pushOrbitGlyph,
+  REPEAT_COMBINE_WINDOW_MS,
   resumeMistStart,
+  splitComboGlyph,
   startIdleRetirement,
   trimGlyphsToTrack,
   visibleGlyphs,
@@ -202,6 +208,22 @@ assert.equal(glyphMotionTrail(track, movedPair[1], 400, 0), null);
 const glidingTrail = glyphMotionTrail(track, movedPair[1], 400, 0.5);
 assert.ok(glidingTrail !== null && glidingTrail.opacity > 0);
 
+const fnPair = pushOrbitGlyph(
+  pushOrbitGlyph([], 1, "F12", 0, 16, false, 0, maxArc),
+  2,
+  "↖",
+  50,
+  16,
+  false,
+  50,
+  maxArc,
+);
+assert.ok(FUNCTION_KEY_GLYPHS.has("F1") && FUNCTION_KEY_GLYPHS.has("F12"));
+for (const sym of ["↖", "↘", "⇞", "⇟", "F1", "F12"]) {
+  assert.ok(ACTION_GLYPHS.has(sym));
+}
+assert.ok(fnPair[1].distance >= 40);
+
 // Theme presets expose all 5 distinct palettes and fall back safely to gold.
 assert.deepEqual(
   KEY_ORBIT_THEMES.map((preset) => preset.id),
@@ -223,5 +245,95 @@ for (const preset of KEY_ORBIT_THEMES) {
   assert.ok(preset.trailText.head.startsWith("#"));
   assert.ok(preset.preview.textGradient.includes("linear-gradient"));
 }
+
+// Repeat-key combination respects off/on toggle, 600ms window, fade cutoff, and skips lock/ime.
+let repeatedOff = pushOrbitGlyph([], 1, "A", 100, 16, false, 100, maxArc, {
+  combineRepeats: false,
+});
+repeatedOff = pushOrbitGlyph(repeatedOff, 2, "A", 250, 16, false, 250, maxArc, {
+  combineRepeats: false,
+});
+assert.equal(repeatedOff.length, 2);
+assert.equal(repeatedOff[0].count, 1);
+
+let repeatedOn = pushOrbitGlyph([], 1, "A", 100, 16, false, 100, maxArc, {
+  combineRepeats: true,
+});
+repeatedOn = pushOrbitGlyph(repeatedOn, 2, "A", 400, 16, false, 400, maxArc, {
+  combineRepeats: true,
+});
+assert.equal(repeatedOn.length, 1);
+assert.equal(repeatedOn[0].id, 1);
+assert.equal(repeatedOn[0].count, 2);
+assert.equal(repeatedOn[0].countUpdatedAt, 400);
+
+repeatedOn = pushOrbitGlyph(
+  repeatedOn,
+  3,
+  "A",
+  400 + REPEAT_COMBINE_WINDOW_MS - 50,
+  16,
+  false,
+  400 + REPEAT_COMBINE_WINDOW_MS - 50,
+  maxArc,
+  { combineRepeats: true },
+);
+assert.equal(repeatedOn.length, 1);
+assert.equal(repeatedOn[0].count, 3);
+
+// Exceeding 600ms starts a fresh entry instead of combining.
+const afterWindow = pushOrbitGlyph(
+  repeatedOn,
+  4,
+  "A",
+  400 + REPEAT_COMBINE_WINDOW_MS - 50 + REPEAT_COMBINE_WINDOW_MS + 10,
+  16,
+  false,
+  400 + REPEAT_COMBINE_WINDOW_MS - 50 + REPEAT_COMBINE_WINDOW_MS + 10,
+  maxArc,
+  { combineRepeats: true },
+);
+assert.equal(afterWindow.length, 2);
+assert.equal(afterWindow[0].id, 4);
+assert.equal(afterWindow[0].count, 1);
+
+// Retired glyphs never combine even if pushed within 600ms.
+const retiredHead = startIdleRetirement(
+  pushOrbitGlyph([], 10, "B", 100, 16, false, 100, maxArc, { combineRepeats: true }),
+  200,
+);
+const afterRetired = pushOrbitGlyph(retiredHead, 11, "B", 220, 16, false, 220, maxArc, {
+  combineRepeats: true,
+});
+assert.equal(afterRetired.length, 2);
+assert.equal(afterRetired[0].id, 11);
+
+// Lock and IME badges are never combined.
+let lockTrail = pushOrbitGlyph([], 20, "__LOCK__", 100, 16, false, 100, maxArc, {
+  kind: "lock",
+  combineRepeats: true,
+});
+lockTrail = pushOrbitGlyph(lockTrail, 21, "__LOCK__", 200, 16, false, 200, maxArc, {
+  kind: "lock",
+  combineRepeats: true,
+});
+assert.equal(lockTrail.length, 2);
+
+let imeTrail = pushOrbitGlyph([], 30, "中", 100, 16, false, 100, maxArc, {
+  kind: "ime",
+  combineRepeats: true,
+});
+imeTrail = pushOrbitGlyph(imeTrail, 31, "中", 200, 16, false, 200, maxArc, {
+  kind: "ime",
+  combineRepeats: true,
+});
+assert.equal(imeTrail.length, 2);
+
+// Combo splitting, scaled spans, and variable lifetime timings behave consistently.
+assert.deepEqual(splitComboGlyph("⇧⌘A"), { modifiers: ["⇧", "⌘"], key: "A" });
+assert.ok(glyphHalfSpan("⇧⌘A", 1, "combo") > glyphHalfSpan("A", 1, "normal"));
+assert.ok(glyphHalfSpan("A", 1.2) > glyphHalfSpan("A", 1));
+assert.equal(orbitTimings(1500).lifetimeMs, 1500);
+assert.equal(orbitTimings(3000).lifetimeMs, 3000);
 
 console.log("key-orbit-layout tests passed");

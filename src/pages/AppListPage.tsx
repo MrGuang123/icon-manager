@@ -1,18 +1,23 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useImperativeHandle, useState, type Ref } from "react";
+import { useCallback, useEffect, useImperativeHandle, useState, type Ref } from "react";
 import {
   addManagedIcon,
   applyAllManagedIcons,
   applyManagedIcon,
   catalogError,
+  checkManagedAppVersions,
+  deleteManagedIcon,
   describeManagedApp,
+  dismissAppUpdateNotice,
   iconNameFromFile,
   managedAppSystemIcon,
-  managedIconPreview,
+  managedIconFaithfulPreview,
   pickManagedIcon,
+  renameManagedIcon,
   restoreManagedIcon,
   selectManagedIcon,
   type AppMetadata,
+  type AppVersionStatus,
   type BatchApplyResult,
   type BatchProgress,
 } from "../catalog";
@@ -20,14 +25,19 @@ import { Button } from "../components/Button";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DropOverlay } from "../components/DropOverlay";
 import { FeedbackBanner, type Feedback } from "../components/FeedbackBanner";
+import { IconPreviewModal, paddingAssessment } from "../components/IconPreviewModal";
 import {
+  CheckCircleIcon,
   CheckIcon,
   ChevronDownIcon,
   ImageIcon,
   LayersIcon,
   PencilIcon,
   PlusIcon,
+  SearchIcon,
   TrashIcon,
+  XIcon,
+  ZoomInIcon,
 } from "../components/Icons";
 import { fileNameFromPath, isAppPath, isIconPath, useFileDrop } from "../hooks/useFileDrop";
 import type { AppEntry, IconEntry } from "../types/models";
@@ -45,9 +55,18 @@ type AppListPageProps = {
   onChanged: () => Promise<void>;
 };
 
-type ConfirmState = { kind: "restore"; app: AppEntry } | { kind: "batch" };
+type ConfirmState =
+  | { kind: "restore"; app: AppEntry }
+  | { kind: "batch"; selectedIds: string[] }
+  | { kind: "delete-icon"; app: AppEntry; icon: IconEntry };
 
-type BusyAction = "apply" | "restore" | "add";
+type FilterMode = "all" | "pending" | "updated" | "idle";
+
+type BusyAction = "apply" | "restore" | "add" | "icon";
+
+function hasPendingIconChange(app: AppEntry): boolean {
+  return Boolean(app.selectedIconId && app.selectedIconId !== app.lastAppliedIconId);
+}
 
 export function AppListPage({
   activityRef,
@@ -70,19 +89,62 @@ export function AppListPage({
   const [batchResult, setBatchResult] = useState<BatchApplyResult | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [iconRevision, setIconRevision] = useState(0);
+  const [previewModal, setPreviewModal] = useState<{
+    appId: string;
+    iconId: string;
+    iconName: string;
+  } | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterMode, setFilterMode] = useState<FilterMode>("all");
+  const [versionStatuses, setVersionStatuses] = useState<AppVersionStatus[]>([]);
+
+  const refreshVersions = useCallback(async () => {
+    try {
+      const next = await checkManagedAppVersions();
+      setVersionStatuses(next);
+    } catch {
+      // Version check is best-effort and never blocks icon management.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshVersions();
+  }, [apps, refreshVersions]);
 
   const controlsBusy = busyAppId !== null || batching;
   const orderedApps = [
     ...apps.filter((app) => app.isSelf),
     ...apps.filter((app) => !app.isSelf),
   ];
-  const expandedApp = orderedApps.find((app) => app.id === expandedId) ?? null;
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const versionMap = new Map(versionStatuses.map((item) => [item.appId, item]));
+  const updatedAppIds = new Set(
+    versionStatuses.filter((item) => item.mayHaveUpdated).map((item) => item.appId),
+  );
+  const filterCounts = {
+    all: orderedApps.length,
+    pending: orderedApps.filter(hasPendingIconChange).length,
+    updated: orderedApps.filter((app) => updatedAppIds.has(app.id)).length,
+    idle: orderedApps.filter((app) => !app.selectedIconId).length,
+  };
+  const filteredApps = orderedApps.filter((app) => {
+    if (filterMode === "pending" && !hasPendingIconChange(app)) return false;
+    if (filterMode === "updated" && !updatedAppIds.has(app.id)) return false;
+    if (filterMode === "idle" && app.selectedIconId) return false;
+    if (normalizedQuery) {
+      const matchName = app.name.toLowerCase().includes(normalizedQuery);
+      const matchBundle = app.bundleId?.toLowerCase().includes(normalizedQuery) ?? false;
+      if (!matchName && !matchBundle) return false;
+    }
+    return true;
+  });
+  const expandedApp = filteredApps.find((app) => app.id === expandedId) ?? null;
 
   const { dragging, kinds } = useFileDrop(
     (paths) => void handleDrop(paths),
     !controlsBusy && confirm === null,
   );
-  useImperativeHandle(activityRef, () => controlsBusy || dragging || confirm !== null);
+  useImperativeHandle(activityRef, () => controlsBusy || dragging || confirm !== null || previewModal !== null);
 
   function toggle(appId: string) {
     setExpandedId((current) => (current === appId ? null : appId));
@@ -142,8 +204,8 @@ export function AppListPage({
     }
   }
 
-  async function applyAll() {
-    if (batching || busyAppId !== null) {
+  async function applyAll(selectedAppIds: string[]) {
+    if (batching || busyAppId !== null || selectedAppIds.length === 0) {
       return;
     }
     setBatching(true);
@@ -155,7 +217,7 @@ export function AppListPage({
       unlisten = await listen<BatchProgress>("batch-apply-progress", (event) => {
         setBatchProgress(event.payload);
       });
-      const result = await applyAllManagedIcons();
+      const result = await applyAllManagedIcons(selectedAppIds);
       setBatchResult(result);
       setBatchProgress(null);
       await onChanged();
@@ -165,6 +227,32 @@ export function AppListPage({
       unlisten?.();
       setBatching(false);
     }
+  }
+
+  async function dismissUpdateForApp(app: AppEntry) {
+    if (controlsBusy) return;
+    setBusyAppId(app.id);
+    setBusyAction("icon");
+    setFeedback(null);
+    try {
+      await dismissAppUpdateNotice(app.id);
+      await onChanged();
+      await refreshVersions();
+      setFeedback({ tone: "info", message: `已忽略「${app.name}」本次版本变更提醒。` });
+    } catch (error) {
+      setFeedback({ tone: "error", message: catalogError(error).message });
+    } finally {
+      setBusyAppId(null);
+      setBusyAction(null);
+    }
+  }
+
+  function openBatchConfirm(onlyUpdated: boolean) {
+    const eligible = orderedApps.filter((app) => app.selectedIconId !== null);
+    const defaultSelected = onlyUpdated
+      ? eligible.filter((app) => updatedAppIds.has(app.id)).map((app) => app.id)
+      : eligible.map((app) => app.id);
+    setConfirm({ kind: "batch", selectedIds: defaultSelected });
   }
 
   async function addIcon(app: AppEntry) {
@@ -178,7 +266,14 @@ export function AppListPage({
       }
       await addManagedIcon(app.id, selected.path, selected.name);
       await onChanged();
-      setFeedback({ tone: "success", message: `已添加图标「${selected.name}」。` });
+      if (selected.lowResolution) {
+        setFeedback({
+          tone: "info",
+          message: `已添加图标「${selected.name}」（${selected.width}×${selected.height}），分辨率低于 512px，在 Finder 大图标下可能发糊。`,
+        });
+      } else {
+        setFeedback({ tone: "success", message: `已添加图标「${selected.name}」。` });
+      }
     } catch (error) {
       setFeedback({ tone: "error", message: catalogError(error).message });
     } finally {
@@ -234,20 +329,94 @@ export function AppListPage({
       return;
     }
 
-    if (pngPaths.length === 0) {
+      if (pngPaths.length === 0) {
       if (appPaths.length === 0) {
-        setFeedback({ tone: "info", message: "只支持拖入 .app 应用包、PNG 或 ICNS 图标。" });
+        setFeedback({ tone: "info", message: "支持拖入 .app 应用包，以及 PNG / ICNS / JPG / WebP / HEIC / TIFF 图标。" });
       }
       return;
     }
     if (!expandedApp) {
       setFeedback({
         tone: "info",
-        message: "请先展开一个应用，再把 PNG 或 ICNS 拖进窗口，图标会加入该应用的图标库。",
+        message: "请先展开一个应用，再把图标文件拖进窗口，图标会加入该应用的图标库。",
       });
       return;
     }
     await addDroppedIcons(expandedApp, pngPaths);
+  }
+
+  async function applySpecificIcon(app: AppEntry, icon: IconEntry) {
+    if (controlsBusy) {
+      return;
+    }
+    setBusyAppId(app.id);
+    setBusyAction("apply");
+    setFeedback(null);
+    try {
+      if (app.selectedIconId !== icon.id) {
+        await selectManagedIcon(app.id, icon.id);
+      }
+      const result = await applyManagedIcon(app.id);
+      setFeedback({ tone: "success", message: result.message });
+      await onChanged();
+    } catch (error) {
+      setFeedback({ tone: "error", message: catalogError(error).message });
+      await onChanged();
+    } finally {
+      setBusyAppId(null);
+      setBusyAction(null);
+    }
+  }
+
+  async function renameIconEntry(app: AppEntry, icon: IconEntry, nextName: string) {
+    const trimmed = nextName.trim();
+    if (!trimmed || trimmed === icon.name || controlsBusy) {
+      return;
+    }
+    setBusyAppId(app.id);
+    setBusyAction("icon");
+    setFeedback(null);
+    try {
+      await renameManagedIcon(app.id, icon.id, trimmed);
+      await onChanged();
+      setFeedback({ tone: "success", message: `已将图标重命名为「${trimmed.slice(0, 40)}」。` });
+    } catch (error) {
+      setFeedback({ tone: "error", message: catalogError(error).message });
+    } finally {
+      setBusyAppId(null);
+      setBusyAction(null);
+    }
+  }
+
+  async function removeIconEntry(app: AppEntry, icon: IconEntry) {
+    if (controlsBusy) {
+      return;
+    }
+    setBusyAppId(app.id);
+    setBusyAction("icon");
+    setFeedback(null);
+    try {
+      await deleteManagedIcon(app.id, icon.id);
+      await onChanged();
+      setIconRevision((revision) => revision + 1);
+      setFeedback({ tone: "success", message: `已删除图标「${icon.name}」。` });
+    } catch (error) {
+      setFeedback({ tone: "error", message: catalogError(error).message });
+    } finally {
+      setBusyAppId(null);
+      setBusyAction(null);
+    }
+  }
+
+  function requestDeleteIcon(app: AppEntry, icon: IconEntry) {
+    if (controlsBusy) {
+      return;
+    }
+    if (app.selectedIconId === icon.id || app.lastAppliedIconId === icon.id) {
+      setConfirm({ kind: "delete-icon", app, icon });
+      return;
+    }
+    void removeIconEntry(app, icon);
   }
 
   function runConfirmed() {
@@ -258,8 +427,10 @@ export function AppListPage({
     }
     if (current.kind === "restore") {
       void restoreDefault(current.app);
+    } else if (current.kind === "delete-icon") {
+      void removeIconEntry(current.app, current.icon);
     } else {
-      void applyAll();
+      void applyAll(current.selectedIds);
     }
   }
 
@@ -269,10 +440,10 @@ export function AppListPage({
       : `松开以添加 ${kinds.pngs} 张图标`;
   const dropDetail =
     kinds.apps > 0
-      ? "将打开新增页面并自动填入这个 .app；PNG 和 ICNS 可以在编辑页继续拖入。"
+      ? "将打开新增页面并自动填入这个 .app；图标文件可以在编辑页继续拖入。"
       : expandedApp
         ? `图标会加入「${expandedApp.name}」的图标库。`
-        : "请先展开一个应用，PNG 或 ICNS 才能加入图标库。";
+        : "请先展开一个应用，图标文件才能加入图标库。";
 
   return (
     <main className="stage">
@@ -293,9 +464,9 @@ export function AppListPage({
             </Button>
             <Button
               variant="secondary"
-              disabled={controlsBusy || apps.length === 0}
-              title="对所有已选中图标的应用逐个执行替换"
-              onClick={() => setConfirm({ kind: "batch" })}
+              disabled={controlsBusy || apps.every((app) => !app.selectedIconId)}
+              title="选择并逐个应用已选中图标的应用"
+              onClick={() => openBatchConfirm(false)}
             >
               {batching ? <span className="spinner" aria-hidden="true" /> : <LayersIcon width={15} height={15} />}
               {batching ? "正在批量应用…" : "全部应用"}
@@ -329,6 +500,74 @@ export function AppListPage({
           ) : null}
 
           <FeedbackBanner feedback={feedback} onDismiss={() => setFeedback(null)} />
+
+          {filterCounts.updated > 0 ? (
+            <div className="update-summary-banner" role="status">
+              <div className="min-w-0 flex-1">
+                <p className="update-summary-title">
+                  {filterCounts.updated} 个应用可能已更新，建议重新应用图标
+                </p>
+                <p className="hint-text">
+                  系统更新应用后可能会重置自定义图标；可一键勾选这些应用重新应用或逐个忽略。
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={controlsBusy}
+                onClick={() => openBatchConfirm(true)}
+              >
+                查看并重新应用
+              </Button>
+            </div>
+          ) : null}
+
+          {apps.length > 0 ? (
+            <div className="list-filters">
+              <div className="list-search-wrap">
+                <SearchIcon width={14} height={14} className="list-search-icon" />
+                <input
+                  type="search"
+                  className="list-search-input"
+                  value={searchQuery}
+                  placeholder="搜索应用名称或 Bundle ID…"
+                  aria-label="搜索应用名称或 Bundle ID"
+                  onChange={(event) => setSearchQuery(event.currentTarget.value)}
+                />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    className="list-search-clear"
+                    aria-label="清空搜索"
+                    title="清空搜索"
+                    onClick={() => setSearchQuery("")}
+                  >
+                    <XIcon width={12} height={12} />
+                  </button>
+                ) : null}
+              </div>
+              <div className="filter-chips" role="tablist" aria-label="按状态筛选应用">
+                {([
+                  ["all", "全部", filterCounts.all],
+                  ["pending", "待应用", filterCounts.pending],
+                  ["updated", "应用已更新", filterCounts.updated],
+                  ["idle", "未选图标", filterCounts.idle],
+                ] as const).map(([value, label, count]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="tab"
+                    aria-selected={filterMode === value}
+                    className={`filter-chip ${filterMode === value ? "is-active" : ""}`}
+                    onClick={() => setFilterMode(value)}
+                  >
+                    <span>{label}</span>
+                    <span className="filter-chip-count">{count}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           {batching && batchProgress ? (
             <div
@@ -381,18 +620,39 @@ export function AppListPage({
               </span>
               <h2 className="text-base font-semibold">还没有管理的应用</h2>
               <p className="empty-copy">
-                选择一个 .app。有对应内置图标时会自动加入；也可以再拖入 PNG 或 ICNS。
+                选择一个 .app。有对应内置图标时会自动加入；也可以再拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF。
               </p>
               <Button variant="primary" onClick={onCreate}>
                 <PlusIcon width={15} height={15} />
                 新增第一个应用
               </Button>
             </div>
+          ) : filteredApps.length === 0 ? (
+            <div className="empty-state">
+              <span className="empty-icon">
+                <SearchIcon width={22} height={22} />
+              </span>
+              <h2 className="text-base font-semibold">没有匹配的应用</h2>
+              <p className="empty-copy">
+                当前搜索或状态筛选条件下没有符合的应用记录。
+              </p>
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setSearchQuery("");
+                  setFilterMode("all");
+                }}
+              >
+                重置筛选
+              </Button>
+            </div>
           ) : (
             <div className="space-y-3">
-              {orderedApps.map((app) => {
+              {filteredApps.map((app) => {
                 const expanded = expandedId === app.id;
                 const devSelfMode = app.isSelf && !app.appPath;
+                const versionStatus = versionMap.get(app.id);
+                const appMayHaveUpdated = Boolean(versionStatus?.mayHaveUpdated);
                 return (
                   <article
                     key={app.id}
@@ -420,19 +680,41 @@ export function AppListPage({
                           </span>
                           <span className="app-subline">
                             <AppStatus app={app} />
+                            {appMayHaveUpdated ? (
+                              <span
+                                className="status-pill status-updated"
+                                title={`上次应用时版本 ${versionStatus?.lastAppliedVersion ?? ""}，当前版本 ${versionStatus?.currentVersion ?? "未知"}，更新可能重置了自定义图标。`}
+                              >
+                                <span className="status-dot" aria-hidden="true" />
+                                应用已更新 · 建议重新应用
+                              </span>
+                            ) : null}
                             <span className="app-state-text">
                               {devSelfMode
                                 ? "开发模式：打包后将自动指向 Icon Manager.app"
-                                : app.lastAppliedIconId
-                                  ? "不代表系统当前一定仍在使用该图标"
-                                  : app.selectedIconId
-                                    ? "已选中，尚未应用到系统"
-                                    : "尚未选择图标"}
+                                : app.selectedIconId && app.lastAppliedIconId && app.selectedIconId !== app.lastAppliedIconId
+                                  ? "已选新图标，点击「应用」后生效"
+                                  : app.lastAppliedIconId
+                                    ? "不代表系统当前一定仍在使用该图标"
+                                    : app.selectedIconId
+                                      ? "已选中，尚未应用到系统"
+                                      : "尚未选择图标"}
                             </span>
                           </span>
                         </span>
                       </button>
                       <div className="app-actions">
+                        {appMayHaveUpdated ? (
+                          <button
+                            type="button"
+                            className="update-dismiss-btn"
+                            disabled={controlsBusy}
+                            title="仅将已记录版本号更新为当前版本，不修改系统图标"
+                            onClick={() => void dismissUpdateForApp(app)}
+                          >
+                            忽略
+                          </button>
+                        ) : null}
                         <Button
                           size="sm"
                           variant="ghost"
@@ -444,9 +726,15 @@ export function AppListPage({
                         </Button>
                         <Button
                           size="sm"
-                          variant="secondary"
+                          variant={hasPendingIconChange(app) ? "primary" : "secondary"}
                           disabled={controlsBusy || !app.selectedIconId}
-                          title={app.selectedIconId ? "把选中的图标应用到系统" : "请先展开并选中一张图标"}
+                          title={
+                            hasPendingIconChange(app)
+                              ? "把新选中的图标应用到系统"
+                              : app.selectedIconId
+                                ? "把选中的图标应用到系统"
+                                : "请先展开并选中一张图标"
+                          }
                           onClick={() => void applySelected(app)}
                         >
                           {busyAppId === app.id && busyAction === "apply" ? "正在应用…" : "应用"}
@@ -489,7 +777,7 @@ export function AppListPage({
                             <div className="icon-empty">
                               <ImageIcon width={20} height={20} />
                               <p>这个应用还没有图标。</p>
-                              <p className="hint-text">拖入 PNG 或 ICNS，或点击下方的「添加图标」。</p>
+                              <p className="hint-text">拖入图片或 ICNS，或点击下方的「添加图标」。</p>
                             </div>
                           ) : (
                             <div
@@ -503,9 +791,20 @@ export function AppListPage({
                                   appId={app.id}
                                   icon={icon}
                                   selected={app.selectedIconId === icon.id}
+                                  applied={app.lastAppliedIconId === icon.id}
                                   disabled={controlsBusy}
                                   active={expanded}
                                   onSelect={() => void chooseIcon(app, icon)}
+                                  onPreview={() =>
+                                    setPreviewModal({
+                                      appId: app.id,
+                                      iconId: icon.id,
+                                      iconName: icon.name,
+                                    })
+                                  }
+                                  onApply={() => void applySpecificIcon(app, icon)}
+                                  onRename={(nextName) => void renameIconEntry(app, icon, nextName)}
+                                  onDelete={() => requestDeleteIcon(app, icon)}
                                 />
                               ))}
                             </div>
@@ -516,7 +815,7 @@ export function AppListPage({
                               size="sm"
                               variant="secondary"
                               disabled={controlsBusy}
-                              title="从文件选择器添加 PNG 或 ICNS，也可以直接拖入"
+                              title="从文件选择器添加 PNG、ICNS、JPG、WebP、HEIC 或 TIFF，也可以直接拖入"
                               onClick={() => void addIcon(app)}
                             >
                               {busyAppId === app.id && busyAction === "add" ? (
@@ -570,20 +869,55 @@ export function AppListPage({
 
       <ConfirmDialog
         open={confirm !== null}
-        title={confirm?.kind === "restore" ? "恢复默认图标？" : "全部应用？"}
+        title={
+          confirm?.kind === "restore"
+            ? "恢复默认图标？"
+            : confirm?.kind === "delete-icon"
+              ? "删除图标？"
+              : "确认批量应用名单"
+        }
         description={
           confirm?.kind === "restore" ? (
             <>
               将清除「{confirm.app.name}」由本工具设置的自定义图标，已保存的图标会保留在图标库中。该操作不能恢复你以前手动设置的另一个图标。
             </>
-          ) : (
-            <>将对所有已选中图标的应用逐个执行替换。某个应用失败不会中断其他应用。程序坞里已经固定的图标不会因此更新。</>
-          )
+          ) : confirm?.kind === "delete-icon" ? (
+            <>
+              图标「{confirm.icon.name}」当前为{confirm.app.lastAppliedIconId === confirm.icon.id ? "上次应用的图标" : "选中图标"}。删除后不可恢复，但不会改动系统中已生效的图标。
+            </>
+          ) : confirm?.kind === "batch" ? (
+            <BatchConfirmChecklist
+              apps={orderedApps.filter((app) => app.selectedIconId !== null)}
+              updatedAppIds={updatedAppIds}
+              selectedIds={confirm.selectedIds}
+              onChange={(nextIds) => setConfirm({ kind: "batch", selectedIds: nextIds })}
+            />
+          ) : null
         }
-        confirmLabel={confirm?.kind === "restore" ? "恢复默认" : "开始应用"}
-        tone={confirm?.kind === "restore" ? "danger" : "default"}
+        confirmLabel={
+          confirm?.kind === "restore"
+            ? "恢复默认"
+            : confirm?.kind === "delete-icon"
+              ? "确认删除"
+              : `开始应用（${confirm?.kind === "batch" ? confirm.selectedIds.length : 0}）`
+        }
+        confirmDisabled={confirm?.kind === "batch" && confirm.selectedIds.length === 0}
+        tone={confirm?.kind === "restore" || confirm?.kind === "delete-icon" ? "danger" : "default"}
         onConfirm={runConfirmed}
         onCancel={() => setConfirm(null)}
+      />
+
+      <IconPreviewModal
+        open={previewModal !== null}
+        appId={previewModal?.appId}
+        iconId={previewModal?.iconId ?? null}
+        iconName={previewModal?.iconName ?? ""}
+        onNormalized={async (createdName) => {
+          await onChanged();
+          setIconRevision((revision) => revision + 1);
+          setFeedback({ tone: "success", message: `已生成规范副本「${createdName}」。` });
+        }}
+        onClose={() => setPreviewModal(null)}
       />
     </main>
   );
@@ -598,8 +932,8 @@ function RowIcon({ app, revision }: { app: AppEntry; revision: number }) {
     let cancelled = false;
     setLoading(true);
     const request = iconId
-      ? managedIconPreview(iconId).then((result) => result.previewDataUrl)
-      : managedAppSystemIcon(app.id);
+      ? managedIconFaithfulPreview(iconId).then((result) => result.previewDataUrl)
+      : managedAppSystemIcon(app.id, true);
     void request
       .then((dataUrl) => {
         if (!cancelled) {
@@ -637,6 +971,17 @@ function RowIcon({ app, revision }: { app: AppEntry; revision: number }) {
 }
 
 function AppStatus({ app }: { app: AppEntry }) {
+  if (app.selectedIconId && app.lastAppliedIconId && app.selectedIconId !== app.lastAppliedIconId) {
+    return (
+      <span
+        className="status-pill status-pending"
+        title="当前选中的图标与上一次应用的图标不同，点击「应用」后才会修改系统图标。"
+      >
+        <span className="status-dot" aria-hidden="true" />
+        已选中新图标 · 未应用
+      </span>
+    );
+  }
   if (app.lastAppliedIconId) {
     return (
       <span
@@ -668,19 +1013,36 @@ function IconChoice({
   appId,
   icon,
   selected,
+  applied,
   disabled,
   active,
   onSelect,
+  onPreview,
+  onApply,
+  onRename,
+  onDelete,
 }: {
   appId: string;
   icon: IconEntry;
   selected: boolean;
+  applied: boolean;
   disabled: boolean;
   active: boolean;
   onSelect: () => void;
+  onPreview: () => void;
+  onApply: () => void;
+  onRename: (nextName: string) => void;
+  onDelete: () => void;
 }) {
   const [preview, setPreview] = useState<string | null>(null);
+  const [contentRatio, setContentRatio] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [renaming, setRenaming] = useState(false);
+  const [draftName, setDraftName] = useState(icon.name);
+
+  useEffect(() => {
+    setDraftName(icon.name);
+  }, [icon.name]);
 
   useEffect(() => {
     // Collapsed rows stay mounted for the expand/collapse animation.
@@ -690,15 +1052,17 @@ function IconChoice({
     }
     let cancelled = false;
     setLoading(true);
-    void managedIconPreview(icon.id)
+    void managedIconFaithfulPreview(icon.id)
       .then((result) => {
         if (!cancelled) {
           setPreview(result.previewDataUrl);
+          setContentRatio(result.contentRatio);
         }
       })
       .catch(() => {
         if (!cancelled) {
           setPreview(null);
+          setContentRatio(null);
         }
       })
       .finally(() => {
@@ -711,34 +1075,145 @@ function IconChoice({
     };
   }, [icon.id, active]);
 
+  function commitRename() {
+    if (!renaming) return;
+    setRenaming(false);
+    const trimmed = draftName.trim();
+    if (trimmed && trimmed !== icon.name) {
+      onRename(trimmed);
+    } else {
+      setDraftName(icon.name);
+    }
+  }
+
+  const stateSummary = selected && applied
+    ? "已选中且为上次应用"
+    : selected
+      ? "已选中"
+      : applied
+        ? "上次应用"
+        : "点击选中";
+  const assessment = paddingAssessment(contentRatio);
+  const sizeWarn = assessment && assessment.kind !== "normal" ? assessment : null;
+
   return (
-    <label className={`icon-card ${selected ? "is-selected" : ""}`} title={`${icon.name} · 点击选中`}>
-      <input
-        type="radio"
-        className="sr-only"
-        name={`icons-${appId}`}
-        checked={selected}
-        disabled={disabled}
-        onChange={onSelect}
-      />
-      <span className="icon-thumb-wrap">
-        {loading ? (
-          <span className="skeleton icon-thumb" aria-hidden="true" />
-        ) : preview ? (
-          <img src={preview} alt="" className="icon-thumb" />
-        ) : (
-          <span className="icon-thumb icon-thumb-empty" aria-hidden="true">
-            <ImageIcon width={20} height={20} />
-          </span>
-        )}
-        {selected ? (
-          <span className="icon-check" aria-hidden="true">
-            <CheckIcon width={11} height={11} />
-          </span>
-        ) : null}
-      </span>
-      <span className="icon-name">{icon.name}</span>
-    </label>
+    <div
+      className={`icon-card ${selected ? "is-selected" : ""}`}
+      title={`${icon.name} · ${stateSummary}`}
+      onKeyDown={(event) => {
+        if (event.key === " " && !event.repeat && event.target instanceof HTMLInputElement && event.target.type === "radio") {
+          event.preventDefault();
+          onPreview();
+        }
+      }}
+    >
+      <div className="icon-card-toolbar">
+        <button
+          type="button"
+          className="icon-card-action"
+          title="查看大图预览（或聚焦卡片后按空格）"
+          aria-label={`放大预览 ${icon.name}`}
+          disabled={disabled}
+          onClick={onPreview}
+        >
+          <ZoomInIcon width={12} height={12} />
+        </button>
+        <button
+          type="button"
+          className="icon-card-action"
+          title="应用此图标（会立即修改系统图标）"
+          aria-label={`应用图标 ${icon.name}`}
+          disabled={disabled}
+          onClick={onApply}
+        >
+          <CheckCircleIcon width={12} height={12} />
+        </button>
+        <button
+          type="button"
+          className="icon-card-action"
+          title="重命名图标"
+          aria-label={`重命名图标 ${icon.name}`}
+          disabled={disabled}
+          onClick={() => {
+            setDraftName(icon.name);
+            setRenaming(true);
+          }}
+        >
+          <PencilIcon width={12} height={12} />
+        </button>
+        <button
+          type="button"
+          className="icon-card-action is-danger"
+          title="删除这张图标"
+          aria-label={`删除图标 ${icon.name}`}
+          disabled={disabled}
+          onClick={onDelete}
+        >
+          <TrashIcon width={12} height={12} />
+        </button>
+      </div>
+      <label className="icon-card-select">
+        <input
+          type="radio"
+          className="sr-only"
+          name={`icons-${appId}`}
+          aria-label={`${icon.name}（${stateSummary}，按空格可查看大图）`}
+          checked={selected}
+          disabled={disabled}
+          onChange={onSelect}
+        />
+        <span className="icon-thumb-wrap">
+          {loading ? (
+            <span className="skeleton icon-thumb" aria-hidden="true" />
+          ) : preview ? (
+            <img src={preview} alt="" className="icon-thumb" />
+          ) : (
+            <span className="icon-thumb icon-thumb-empty" aria-hidden="true">
+              <ImageIcon width={20} height={20} />
+            </span>
+          )}
+          {applied ? (
+            <span className="icon-applied-badge" aria-hidden="true">
+              上次应用
+            </span>
+          ) : null}
+          {sizeWarn ? (
+            <span className={`icon-size-badge is-${sizeWarn.kind}`} title={sizeWarn.detail}>
+              {sizeWarn.label}
+            </span>
+          ) : null}
+          {selected ? (
+            <span className="icon-check" aria-hidden="true">
+              <CheckIcon width={11} height={11} />
+            </span>
+          ) : null}
+        </span>
+        {!renaming ? <span className="icon-name">{icon.name}</span> : null}
+      </label>
+      {renaming ? (
+        <input
+          type="text"
+          className="icon-rename-input"
+          value={draftName}
+          maxLength={40}
+          aria-label="新的图标名称"
+          autoFocus
+          onChange={(event) => setDraftName(event.currentTarget.value)}
+          onBlur={commitRename}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              commitRename();
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setDraftName(icon.name);
+              setRenaming(false);
+            }
+          }}
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -799,6 +1274,83 @@ function ResultStat({
     <div className={`result-stat ${tone ? `result-stat-${tone}` : ""}`}>
       <span className="result-stat-value">{value}</span>
       <span className="result-stat-label">{label}</span>
+    </div>
+  );
+}
+
+function BatchConfirmChecklist({
+  apps,
+  updatedAppIds,
+  selectedIds,
+  onChange,
+}: {
+  apps: AppEntry[];
+  updatedAppIds: Set<string>;
+  selectedIds: string[];
+  onChange: (nextIds: string[]) => void;
+}) {
+  const selectedSet = new Set(selectedIds);
+  const updatedGroup = apps.filter((app) => updatedAppIds.has(app.id));
+  const otherGroup = apps.filter((app) => !updatedAppIds.has(app.id));
+
+  function toggleOne(appId: string, checked: boolean) {
+    if (checked) {
+      onChange([...selectedIds, appId]);
+    } else {
+      onChange(selectedIds.filter((id) => id !== appId));
+    }
+  }
+
+  function renderRow(app: AppEntry) {
+    const selectedIcon = app.icons.find((icon) => icon.id === app.selectedIconId);
+    return (
+      <label key={app.id} className="batch-check-item">
+        <input
+          type="checkbox"
+          checked={selectedSet.has(app.id)}
+          onChange={(event) => toggleOne(app.id, event.currentTarget.checked)}
+        />
+        <span className="batch-check-name">{app.name}</span>
+        {selectedIcon ? <span className="batch-check-icon">→ {selectedIcon.name}</span> : null}
+      </label>
+    );
+  }
+
+  return (
+    <div className="batch-checklist-wrap">
+      <div className="batch-checklist-head">
+        <span>将仅修改以下勾选应用的系统图标（程序坞固定项需手动重新固定）：</span>
+        <span className="batch-checklist-actions">
+          <button
+            type="button"
+            className="batch-link-btn"
+            onClick={() => onChange(apps.map((app) => app.id))}
+          >
+            全选
+          </button>
+          <button
+            type="button"
+            className="batch-link-btn"
+            onClick={() => onChange([])}
+          >
+            全不选
+          </button>
+        </span>
+      </div>
+      <div className="batch-checklist-scroll">
+        {updatedGroup.length > 0 ? (
+          <div className="batch-check-group">
+            <p className="batch-check-group-label">可能已更新的应用</p>
+            {updatedGroup.map(renderRow)}
+          </div>
+        ) : null}
+        {otherGroup.length > 0 ? (
+          <div className="batch-check-group">
+            {updatedGroup.length > 0 ? <p className="batch-check-group-label">其他应用</p> : null}
+            {otherGroup.map(renderRow)}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

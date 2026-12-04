@@ -55,6 +55,23 @@ export type IconPreview = {
   previewDataUrl: string;
 };
 
+export type FaithfulIconPreview = {
+  iconId: string;
+  name: string;
+  previewDataUrl: string;
+  contentRatio: number;
+};
+
+export type LargeIconPreview = {
+  iconId: string;
+  name: string;
+  previewDataUrl: string;
+  contentRatio: number;
+  isOpaque: boolean;
+  width: number;
+  height: number;
+};
+
 export function listManagedApps(): Promise<AppEntry[]> {
   return invoke<AppEntry[]>("list_managed_apps");
 }
@@ -79,8 +96,24 @@ export function managedIconPreview(iconId: string): Promise<IconPreview> {
   return invoke<IconPreview>("managed_icon_preview", { iconId });
 }
 
-export function managedAppSystemIcon(appId: string): Promise<string> {
-  return invoke<string>("managed_app_system_icon", { appId });
+export function managedIconFaithfulPreview(iconId: string): Promise<FaithfulIconPreview> {
+  return invoke<FaithfulIconPreview>("managed_icon_faithful_preview", { iconId });
+}
+
+export function managedIconLargePreview(iconId: string): Promise<LargeIconPreview> {
+  return invoke<LargeIconPreview>("managed_icon_large_preview", { iconId });
+}
+
+export function normalizeManagedIcon(
+  appId: string,
+  iconId: string,
+  applySquircle: boolean,
+): Promise<AppEntry> {
+  return invoke<AppEntry>("normalize_managed_icon", { appId, iconId, applySquircle });
+}
+
+export function managedAppSystemIcon(appId: string, faithful = false): Promise<string> {
+  return invoke<string>("managed_app_system_icon", { appId, faithful });
 }
 
 export function selectManagedIcon(appId: string, iconId: string): Promise<AppEntry> {
@@ -89,6 +122,14 @@ export function selectManagedIcon(appId: string, iconId: string): Promise<AppEnt
 
 export function addManagedIcon(appId: string, sourcePath: string, name: string): Promise<AppEntry> {
   return invoke<AppEntry>("add_managed_icon", { appId, sourcePath, name });
+}
+
+export function renameManagedIcon(appId: string, iconId: string, name: string): Promise<AppEntry> {
+  return invoke<AppEntry>("rename_managed_icon", { appId, iconId, name });
+}
+
+export function deleteManagedIcon(appId: string, iconId: string): Promise<AppEntry> {
+  return invoke<AppEntry>("delete_managed_icon", { appId, iconId });
 }
 
 export function applyManagedIcon(appId: string): Promise<{ success: boolean; code: string; message: string }> {
@@ -122,8 +163,23 @@ export type BatchProgress = {
   status: string;
 };
 
-export function applyAllManagedIcons(): Promise<BatchApplyResult> {
-  return invoke<BatchApplyResult>("apply_all_managed_icons");
+export type AppVersionStatus = {
+  appId: string;
+  lastAppliedVersion: string;
+  currentVersion: string | null;
+  mayHaveUpdated: boolean;
+};
+
+export function applyAllManagedIcons(appIds?: string[]): Promise<BatchApplyResult> {
+  return invoke<BatchApplyResult>("apply_all_managed_icons", appIds ? { appIds } : {});
+}
+
+export function checkManagedAppVersions(): Promise<AppVersionStatus[]> {
+  return invoke<AppVersionStatus[]>("check_managed_app_versions");
+}
+
+export function dismissAppUpdateNotice(appId: string): Promise<AppEntry> {
+  return invoke<AppEntry>("dismiss_app_update_notice", { appId });
 }
 
 export type BuiltinIconPreview = {
@@ -140,7 +196,22 @@ export type ManagedIcon = {
   path: string;
   previewDataUrl: string;
   name: string;
+  width: number;
+  height: number;
+  lowResolution: boolean;
 };
+
+export const ICON_FILE_EXTENSIONS = [
+  "png",
+  "icns",
+  "jpg",
+  "jpeg",
+  "webp",
+  "heic",
+  "heif",
+  "tiff",
+  "tif",
+];
 
 function trackFileDialog<T>(work: () => Promise<T>): Promise<T> {
   window.dispatchEvent(new CustomEvent("icon-manager-file-dialog", { detail: 1 }));
@@ -171,13 +242,22 @@ export function inspectManagedIcon(path: string): Promise<ManagedIcon> {
 }
 
 async function inspectIconPath(path: string): Promise<ManagedIcon> {
-  const inspected = await invoke<{ fileName: string; previewDataUrl: string }>("inspect_icon", {
+  const inspected = await invoke<{
+    fileName: string;
+    previewDataUrl: string;
+    width: number;
+    height: number;
+    lowResolution: boolean;
+  }>("inspect_icon", {
     path,
   });
   return {
     path,
     previewDataUrl: inspected.previewDataUrl,
     name: iconNameFromFile(inspected.fileName),
+    width: inspected.width,
+    height: inspected.height,
+    lowResolution: inspected.lowResolution,
   };
 }
 
@@ -188,7 +268,7 @@ export async function pickManagedIcon(): Promise<ManagedIcon | null> {
       multiple: false,
       directory: false,
       canCreateDirectories: false,
-      filters: [{ name: "图标", extensions: ["png", "icns"] }],
+      filters: [{ name: "图标", extensions: ICON_FILE_EXTENSIONS }],
     });
     if (typeof selected !== "string") {
       return null;
@@ -204,7 +284,7 @@ export async function pickManagedIcons(): Promise<ManagedIcon[]> {
       multiple: true,
       directory: false,
       canCreateDirectories: false,
-      filters: [{ name: "图标", extensions: ["png", "icns"] }],
+      filters: [{ name: "图标", extensions: ICON_FILE_EXTENSIONS }],
     });
     if (selected === null) {
       return [];
@@ -219,7 +299,7 @@ export async function pickManagedIcons(): Promise<ManagedIcon[]> {
 }
 
 export function iconNameFromFile(fileName: string): string {
-  const stem = fileName.replace(/\.(png|icns)$/i, "").trim();
+  const stem = fileName.replace(/\.(png|icns|jpe?g|webp|heic|heif|tiff?)$/i, "").trim();
   return stem || "图标";
 }
 

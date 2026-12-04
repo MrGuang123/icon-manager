@@ -10,6 +10,7 @@ type ConfirmDialogProps = {
   tone?: "default" | "danger";
   alternative?: { label: string; onChoose: () => void };
   busy?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 };
@@ -23,6 +24,7 @@ export function ConfirmDialog({
   tone = "default",
   alternative,
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -85,7 +87,7 @@ export function ConfirmDialog({
           <Button
             variant={tone === "danger" ? "danger" : "primary"}
             onClick={onConfirm}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             autoFocus={false}
           >
             {busy ? "正在处理…" : confirmLabel}
