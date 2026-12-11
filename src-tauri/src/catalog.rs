@@ -27,8 +27,18 @@ use crate::thumbnail::{
 pub(crate) const SELF_APP_NAME: &str = "Icon Manager";
 pub(crate) const SELF_BUNDLE_ID: &str = "com.iconmanager.desktop";
 pub(crate) const LEGACY_SELF_BUNDLE_ID: &str = "com.iconmanager.app";
+pub(crate) const FINDER_APP_PATH: &str = "/System/Library/CoreServices/Finder.app";
+pub(crate) const FINDER_BUNDLE_ID: &str = "com.apple.finder";
 const DEFAULT_SELF_ICON_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 static SELF_SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn is_finder_app(app_path: &str, bundle_id: Option<&str>) -> bool {
+    bundle_id == Some(FINDER_BUNDLE_ID) || app_path == FINDER_APP_PATH
+}
+
+pub(crate) fn is_system_protected_app(app_path: &str, bundle_id: Option<&str>) -> bool {
+    is_finder_app(app_path, bundle_id) || app_path.starts_with("/System/")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,11 +93,9 @@ fn open_store<R: Runtime>(app: &AppHandle<R>) -> Result<IconStore, AppError> {
 pub fn list_managed_apps(app: AppHandle) -> Result<Vec<AppEntry>, AppError> {
     let store = open_store(&app)?;
     let bundle = current_app_bundle_path();
-    let config = ensure_self_entry(
-        &store,
-        builtin_icon_root(&app).as_deref(),
-        bundle.as_deref(),
-    )?;
+    let root = builtin_icon_root(&app);
+    ensure_self_entry(&store, root.as_deref(), bundle.as_deref())?;
+    let config = ensure_finder_entry(&store, root.as_deref())?;
     Ok(config.apps)
 }
 
@@ -96,13 +104,11 @@ pub fn initialize_on_startup<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     let bundle = current_app_bundle_path();
-    let Ok(config) = ensure_self_entry(
-        &store,
-        builtin_icon_root(app).as_deref(),
-        bundle.as_deref(),
-    ) else {
+    let root = builtin_icon_root(app);
+    let Ok(config) = ensure_self_entry(&store, root.as_deref(), bundle.as_deref()) else {
         return;
     };
+    let config = ensure_finder_entry(&store, root.as_deref()).unwrap_or(config);
     sync_self_runtime_icon_from_config(&store, &config);
 }
 
@@ -204,6 +210,64 @@ pub(crate) fn ensure_self_entry(
     Ok(config)
 }
 
+pub(crate) fn ensure_finder_entry(
+    store: &IconStore,
+    builtin_root: Option<&Path>,
+) -> Result<IconConfig, AppError> {
+    let _guard = SELF_SYNC_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut config = store.load()?;
+    if config
+        .apps
+        .iter()
+        .any(|app| !app.is_self && is_finder_app(&app.app_path, app.bundle_id.as_deref()))
+    {
+        return Ok(config);
+    }
+
+    let finder_path = Path::new(FINDER_APP_PATH);
+    if !finder_path.is_dir() {
+        return Ok(config);
+    }
+
+    let metadata = describe_app(finder_path).unwrap_or_else(|_| AppMetadata {
+        path: FINDER_APP_PATH.to_string(),
+        name: "Finder".to_string(),
+        bundle_id: Some(FINDER_BUNDLE_ID.to_string()),
+    });
+
+    let mut imported = Vec::new();
+    if let Some(root) = builtin_root {
+        append_builtin_icons(store, root, FINDER_BUNDLE_ID, &mut imported)?;
+    }
+
+    let entry = AppEntry {
+        id: new_id(),
+        name: metadata.name,
+        bundle_id: metadata.bundle_id,
+        app_path: metadata.path,
+        is_self: false,
+        icons: imported,
+        selected_icon_id: None,
+        last_applied_icon_id: None,
+        last_applied_at: None,
+        last_applied_app_version: None,
+    };
+    let imported_files: Vec<String> = entry
+        .icons
+        .iter()
+        .map(|icon| icon.stored_file_name.clone())
+        .collect();
+    let insert_at = usize::from(config.apps.first().is_some_and(|app| app.is_self));
+    config.apps.insert(insert_at, entry);
+    if let Err(error) = store.save(&config) {
+        rollback_imported(store, &imported_files);
+        return Err(error);
+    }
+    Ok(config)
+}
+
 #[tauri::command]
 pub fn describe_managed_app(path: String) -> Result<AppMetadata, AppError> {
     describe_app(Path::new(&path))
@@ -256,6 +320,11 @@ pub fn select_managed_icon(
     icon_id: String,
 ) -> Result<AppEntry, AppError> {
     select_icon(&open_store(&app)?, &app_id, &icon_id)
+}
+
+#[tauri::command]
+pub fn clear_managed_icon_selection(app: AppHandle, app_id: String) -> Result<AppEntry, AppError> {
+    clear_icon_selection(&open_store(&app)?, &app_id)
 }
 
 #[tauri::command]
@@ -570,21 +639,27 @@ pub fn update_app(
     app_path: &Path,
     icons: &[IconDraft],
 ) -> Result<AppEntry, AppError> {
-    if icons.is_empty() {
-        return Err(AppError::new(ErrorCode::InvalidImage, "请至少保留一张图标。"));
-    }
     let mut config = store.load()?;
     let Some(index) = config.apps.iter().position(|app| app.id == id) else {
         return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要编辑的应用。"));
     };
 
     let previous = config.apps[index].clone();
-    let metadata = if previous.is_self {
+    let is_finder =
+        !previous.is_self && is_finder_app(&previous.app_path, previous.bundle_id.as_deref());
+    if icons.is_empty() && !is_finder {
+        return Err(AppError::new(ErrorCode::InvalidImage, "请至少保留一张图标。"));
+    }
+    let metadata = if previous.is_self || is_finder {
         let requested = app_path.to_str().unwrap_or("");
         if requested != previous.app_path {
             return Err(AppError::new(
                 ErrorCode::InvalidApp,
-                "本应用记录已锁定目标应用，不能更改为其他应用。",
+                if previous.is_self {
+                    "本应用记录已锁定目标应用，不能更改为其他应用。"
+                } else {
+                    "访达记录已锁定目标应用，不能更改为其他应用。"
+                },
             ));
         }
         AppMetadata {
@@ -649,7 +724,7 @@ pub fn update_app(
         .clone()
         .filter(|selected| next_icons.iter().any(|icon| icon.id == *selected))
         .or_else(|| {
-            if previous.selected_icon_id.is_some() || previous.icons.is_empty() {
+            if previous.selected_icon_id.is_some() || (!is_finder && previous.icons.is_empty()) {
                 next_icons.first().map(|icon| icon.id.clone())
             } else {
                 None
@@ -704,6 +779,15 @@ pub fn delete_app(store: &IconStore, id: &str) -> Result<(), AppError> {
             "Icon Manager 为本应用固定记录，不能删除。",
         ));
     }
+    if is_finder_app(
+        &config.apps[index].app_path,
+        config.apps[index].bundle_id.as_deref(),
+    ) {
+        return Err(AppError::new(
+            ErrorCode::InvalidApp,
+            "访达为内置系统应用记录，不能删除。",
+        ));
+    }
     let removed = config.apps.remove(index);
     store.save(&config)?;
     for icon in removed.icons {
@@ -721,6 +805,17 @@ pub fn select_icon(store: &IconStore, app_id: &str, icon_id: &str) -> Result<App
         return Err(AppError::new(ErrorCode::TargetNotFound, "找不到要选中的图标。"));
     }
     app.selected_icon_id = Some(icon_id.to_string());
+    let saved = app.clone();
+    store.save(&config)?;
+    Ok(saved)
+}
+
+pub fn clear_icon_selection(store: &IconStore, app_id: &str) -> Result<AppEntry, AppError> {
+    let mut config = store.load()?;
+    let Some(app) = config.apps.iter_mut().find(|app| app.id == app_id) else {
+        return Err(AppError::new(ErrorCode::TargetNotFound, "找不到这个应用。"));
+    };
+    app.selected_icon_id = None;
     let saved = app.clone();
     store.save(&config)?;
     Ok(saved)
@@ -864,7 +959,14 @@ pub(crate) fn apply_selected_icon_with_bundle(
                 "当前为开发模式，没有可替换的 .app 应用包。请在正式打包后的 Icon Manager.app 中执行替换。",
             ));
         };
-        let bytes = std::fs::read(store.icon_file(&icon.stored_file_name)?)?;
+        if !app.is_self && is_system_protected_app(&app.app_path, app.bundle_id.as_deref()) {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            "该应用受 macOS 系统保护，无法修改系统图标；选中的自定义图标已自动在 Icon Manager 自有程序坞中生效。",
+        ));
+    }
+
+    let bytes = std::fs::read(store.icon_file(&icon.stored_file_name)?)?;
         let result = apply_self_icon(bundle, bytes)?;
         if let Ok(canonical) = bundle.canonicalize()
             && let Some(bundle_str) = canonical.to_str()
@@ -878,6 +980,13 @@ pub(crate) fn apply_selected_icon_with_bundle(
             read_bundle_version(&bundle.join("Contents").join("Info.plist"));
         store.save(&config)?;
         return Ok(result);
+    }
+
+    if !app.is_self && is_system_protected_app(&app.app_path, app.bundle_id.as_deref()) {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            "该应用受 macOS 系统保护，无法修改系统图标；选中的自定义图标已自动在 Icon Manager 自有程序坞中生效。",
+        ));
     }
 
     let bytes = std::fs::read(store.icon_file(&icon.stored_file_name)?)?;
@@ -930,6 +1039,15 @@ pub(crate) fn restore_default_icon_with_bundle(
         }
         cleared
     } else {
+        if is_system_protected_app(
+            &config.apps[index].app_path,
+            config.apps[index].bundle_id.as_deref(),
+        ) {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "该应用受 macOS 系统保护，未修改过系统图标，无需恢复系统图标。",
+            ));
+        }
         let app_path = config.apps[index].app_path.clone();
         clear_custom_icon(&app_path)?
     };
@@ -1040,7 +1158,16 @@ where
     let total = apps.len();
     let mut items = Vec::with_capacity(total);
     for (index, app) in apps.iter().enumerate() {
-        let item = if app.selected_icon_id.is_none() {
+        let item = if !app.is_self && is_system_protected_app(&app.app_path, app.bundle_id.as_deref()) {
+            BatchItemResult {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+                status: "skipped".to_string(),
+                code: "SKIPPED".to_string(),
+                message: "受 macOS 系统保护，自定义图标仅在自有程序坞内生效，已跳过系统替换。"
+                    .to_string(),
+            }
+        } else if app.selected_icon_id.is_none() {
             BatchItemResult {
                 app_id: app.id.clone(),
                 app_name: app.name.clone(),
@@ -1361,6 +1488,9 @@ fn check_app_versions_with_bundle(
     let config = store.load()?;
     let mut results = Vec::new();
     for app in &config.apps {
+        if !app.is_self && is_system_protected_app(&app.app_path, app.bundle_id.as_deref()) {
+            continue;
+        }
         if app.last_applied_icon_id.is_none() {
             continue;
         }
@@ -2406,5 +2536,120 @@ mod tests {
         // Restoring default clears recorded version.
         restore_default_icon(&store, &entry_a.id).unwrap();
         assert!(list_apps(&store).unwrap()[0].last_applied_app_version.is_none());
+    }
+
+    #[test]
+    fn finder_and_system_protected_apps_are_dock_only_and_skipped_in_batch() {
+        assert!(is_finder_app(FINDER_APP_PATH, Some(FINDER_BUNDLE_ID)));
+        assert!(is_finder_app(FINDER_APP_PATH, None));
+        assert!(is_finder_app("/Other/Finder.app", Some(FINDER_BUNDLE_ID)));
+        assert!(!is_finder_app("/Applications/Zed.app", Some("dev.zed.Zed")));
+
+        assert!(is_system_protected_app(FINDER_APP_PATH, Some(FINDER_BUNDLE_ID)));
+        assert!(is_system_protected_app("/System/Applications/Notes.app", None));
+        assert!(!is_system_protected_app("/Applications/Zed.app", Some("dev.zed.Zed")));
+
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let finder_png = files.0.join("finder.png");
+        write_png(&finder_png);
+        let finder_entry = AppEntry {
+            id: new_id(),
+            name: "Finder".to_string(),
+            bundle_id: Some(FINDER_BUNDLE_ID.to_string()),
+            app_path: FINDER_APP_PATH.to_string(),
+            is_self: false,
+            icons: vec![store.import_icon(&finder_png, Some("Custom Finder")).unwrap()],
+            selected_icon_id: None,
+            last_applied_icon_id: None,
+            last_applied_at: None,
+            last_applied_app_version: None,
+        };
+        let selected_id = finder_entry.icons[0].id.clone();
+        let mut config = crate::model::empty_config();
+        config.apps.push(AppEntry {
+            selected_icon_id: Some(selected_id.clone()),
+            ..finder_entry
+        });
+        let finder_id = config.apps[0].id.clone();
+        store.save(&config).unwrap();
+
+        let apply_err = apply_selected_icon(&store, &finder_id).unwrap_err();
+        assert_eq!(apply_err.code, ErrorCode::PermissionDenied);
+
+        let restore_err = restore_default_icon(&store, &finder_id).unwrap_err();
+        assert_eq!(restore_err.code, ErrorCode::PermissionDenied);
+
+        let batch = apply_all_selected_icons(&store, |_| {}).unwrap();
+        assert_eq!(batch.total, 1);
+        assert_eq!(batch.skipped, 1);
+        assert_eq!(batch.succeeded, 0);
+        assert_eq!(batch.failed, 0);
+
+        let cleared = clear_icon_selection(&store, &finder_id).unwrap();
+        assert!(cleared.selected_icon_id.is_none());
+        assert_eq!(cleared.icons.len(), 1);
+        assert_eq!(cleared.icons[0].id, selected_id);
+
+        let reselected = select_icon(&store, &finder_id, &selected_id).unwrap();
+        assert_eq!(reselected.selected_icon_id.as_deref(), Some(selected_id.as_str()));
+    }
+
+    #[test]
+    fn initializes_builtin_finder_entry_once_unselected_and_protects_from_delete_and_rebind() {
+        if !Path::new(FINDER_APP_PATH).is_dir() {
+            return;
+        }
+        let root = TempDir::new();
+        let files = TempDir::new();
+        let store = IconStore::open(&root.0).unwrap();
+        let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/builtin-icons");
+
+        let config = ensure_self_entry(&store, Some(&builtin), None).unwrap();
+        assert_eq!(config.apps.len(), 1);
+
+        let seeded = ensure_finder_entry(&store, Some(&builtin)).unwrap();
+        assert_eq!(seeded.apps.len(), 2);
+        assert!(seeded.apps[0].is_self);
+        let finder = &seeded.apps[1];
+        assert!(!finder.is_self);
+        assert!(is_finder_app(&finder.app_path, finder.bundle_id.as_deref()));
+        assert_eq!(finder.icons.len(), 7);
+        assert!(finder.selected_icon_id.is_none());
+        assert!(finder.last_applied_icon_id.is_none());
+
+        // Selecting an icon and adding another app + reordering must not be overwritten.
+        let chosen_id = finder.icons[0].id.clone();
+        select_icon(&store, &finder.id, &chosen_id).unwrap();
+        let other = write_app(&files.0, "Other", "app.other.test");
+        let created_other = create_app(&store, &other, &[]).unwrap();
+        let self_id = seeded.apps[0].id.clone();
+        reorder_apps(
+            &store,
+            &[self_id, created_other.id.clone(), finder.id.clone()],
+        )
+        .unwrap();
+
+        let again = ensure_finder_entry(&store, Some(&builtin)).unwrap();
+        assert_eq!(again.apps.len(), 3);
+        assert_eq!(again.apps[1].id, created_other.id);
+        assert_eq!(again.apps[2].id, finder.id);
+        assert_eq!(again.apps[2].selected_icon_id.as_deref(), Some(chosen_id.as_str()));
+
+        // Cannot delete Finder or rebind it to another .app.
+        assert_eq!(
+            delete_app(&store, &finder.id).unwrap_err().code,
+            ErrorCode::InvalidApp
+        );
+        assert_eq!(
+            update_app(&store, &finder.id, &other, &[]).unwrap_err().code,
+            ErrorCode::InvalidApp
+        );
+
+        // Editing Finder with 0 icons is allowed and falls back cleanly to system default icon.
+        let cleared = update_app(&store, &finder.id, Path::new(FINDER_APP_PATH), &[]).unwrap();
+        assert!(cleared.icons.is_empty());
+        assert!(cleared.selected_icon_id.is_none());
     }
 }

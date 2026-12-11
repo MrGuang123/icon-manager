@@ -76,6 +76,27 @@ export function listManagedApps(): Promise<AppEntry[]> {
   return invoke<AppEntry[]>("list_managed_apps");
 }
 
+export const FINDER_APP_PATH = "/System/Library/CoreServices/Finder.app";
+export const FINDER_BUNDLE_ID = "com.apple.finder";
+
+export function isFinderApp(app: {
+  appPath?: string | null;
+  path?: string | null;
+  bundleId?: string | null;
+}): boolean {
+  const path = app.appPath ?? app.path ?? "";
+  return app.bundleId === FINDER_BUNDLE_ID || path === FINDER_APP_PATH;
+}
+
+export function isSystemProtectedApp(app: {
+  appPath?: string | null;
+  path?: string | null;
+  bundleId?: string | null;
+}): boolean {
+  const path = app.appPath ?? app.path ?? "";
+  return isFinderApp(app) || path.startsWith("/System/");
+}
+
 export function describeManagedApp(path: string): Promise<AppMetadata> {
   return invoke<AppMetadata>("describe_managed_app", { path });
 }
@@ -118,6 +139,14 @@ export function managedAppSystemIcon(appId: string, faithful = false): Promise<s
 
 export function selectManagedIcon(appId: string, iconId: string): Promise<AppEntry> {
   return invoke<AppEntry>("select_managed_icon", { appId, iconId });
+}
+
+export function clearManagedIconSelection(appId: string): Promise<AppEntry> {
+  return invoke<AppEntry>("clear_managed_icon_selection", { appId });
+}
+
+export function openNewFinderWindow(appId: string): Promise<void> {
+  return invoke<void>("open_new_finder_window", { appId });
 }
 
 export function addManagedIcon(appId: string, sourcePath: string, name: string): Promise<AppEntry> {

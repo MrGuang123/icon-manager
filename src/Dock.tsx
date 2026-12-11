@@ -11,7 +11,7 @@ import {
   type CSSProperties,
   type MouseEvent,
 } from "react";
-import { catalogError } from "./catalog";
+import { catalogError, isFinderApp, openNewFinderWindow } from "./catalog";
 import { DockAppButton, DockImage, pruneIconPreviewCache } from "./components/DockAppButton";
 import { DockMenu, type DockMenuState } from "./components/DockMenu";
 import { SettingsIcon } from "./components/Icons";
@@ -20,7 +20,6 @@ import { YinYangBall } from "./components/YinYangBall";
 import {
   DEFAULT_DOCK_METRICS,
   isRingView,
-  ringBloomOffsets,
   type DockLayout,
   type DockMetrics,
   type DockView,
@@ -34,9 +33,11 @@ import type { DockDisplayMode, DockRingStyle, KeyOrbitStatus } from "./types/mod
 import { EYE_CARE_REMINDER } from "./utils/focusTimer";
 import "./dock.css";
 
-const RING_CLASSIC_MS = 180;
-const RING_COSMIC_OPEN_MS = 260;
-const RING_COSMIC_CLOSE_MS = 170;
+const RING_CLASSIC_OPEN_MS = 200;
+const RING_CLASSIC_CLOSE_MS = 170;
+const RING_COSMIC_OPEN_MS = 240;
+const RING_COSMIC_CLOSE_MS = 190;
+const RING_MOTION_FALLBACK_PAD_MS = 140;
 const BOUNCE_TIMEOUT_MS = 8000;
 const TOAST_VISIBLE_MS = 4500;
 const TOAST_FADE_MS = 300;
@@ -68,7 +69,7 @@ type DockViewState = {
   fullscreenOverlay: boolean;
   ballExpanded: boolean;
   settingsOpen: boolean;
-  ringMotion: "in" | "out" | null;
+  ringMotion: "prepare" | "in" | "out" | null;
 };
 
 type DockViewAction =
@@ -77,6 +78,7 @@ type DockViewAction =
   | { type: "setFullscreenOverlay"; enabled: boolean }
   | { type: "expandBall" }
   | { type: "collapseBallNow" }
+  | { type: "prepareRingOpenMotion" }
   | { type: "startRingOpenMotion" }
   | { type: "finishRingOpenMotion" }
   | { type: "startRingCloseMotion" }
@@ -106,14 +108,20 @@ function dockViewReducer(state: DockViewState, action: DockViewAction): DockView
       return state.ballExpanded ? state : { ...state, ballExpanded: true };
     case "collapseBallNow":
       return { ...state, ballExpanded: false, ringMotion: null };
+    case "prepareRingOpenMotion":
+      return { ...state, ringMotion: "prepare" };
     case "startRingOpenMotion":
-      return { ...state, ringMotion: "in" };
+      return state.ringMotion === "prepare" ? { ...state, ringMotion: "in" } : state;
     case "finishRingOpenMotion":
-      return state.ringMotion === "in" ? { ...state, ringMotion: null } : state;
+      return state.ringMotion === "in" || state.ringMotion === "prepare"
+        ? { ...state, ringMotion: null }
+        : state;
     case "startRingCloseMotion":
       return { ...state, ringMotion: "out" };
     case "finishRingCloseMotion":
-      return { ...state, ringMotion: null, ballExpanded: false };
+      return state.ringMotion === "out"
+        ? { ...state, ringMotion: null, ballExpanded: false }
+        : state;
     case "setSettingsOpen":
       return state.settingsOpen === action.open ? state : { ...state, settingsOpen: action.open };
   }
@@ -253,13 +261,18 @@ export function Dock() {
     setMenu(null);
   }, []);
 
-  const showQuitMenu = useCallback((appId: string, x: number, y: number, force: boolean) => {
+  const showAppMenu = useCallback((appId: string, x: number, y: number, force: boolean) => {
+    const target = dockApps.find((item) => item.id === appId);
+    if (target && isFinderApp(target)) {
+      setMenu({ appId, x, y, kind: "finder", force: false });
+      return;
+    }
     if (running[appId] !== "running") {
       setMenu(null);
       return;
     }
-    setMenu({ appId, x, y, force });
-  }, [running]);
+    setMenu({ appId, x, y, kind: "quit", force });
+  }, [dockApps, running]);
 
   const sortDrag = useSortDrag({
     apps: dockApps,
@@ -269,7 +282,7 @@ export function Dock() {
     listRef,
     ringRef,
     optionDownRef,
-    onHoldMenu: showQuitMenu,
+    onHoldMenu: showAppMenu,
     onDismissMenu: dismissMenu,
     onFeedback: setFeedback,
   });
@@ -278,26 +291,52 @@ export function Dock() {
 
   const collapseRing = useCallback(() => {
     if (!showRing || ringMotion === "out") return;
-    setFocusedRingAppId(null);
+    clearHoverLabel();
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       dispatch({ type: "collapseBallNow" });
       return;
     }
     dispatch({ type: "startRingCloseMotion" });
+  }, [clearHoverLabel, ringMotion, showRing]);
+
+  useEffect(() => {
     window.clearTimeout(ringMotionTimerRef.current);
-    const closeMs = ringStyleRef.current === "classic" ? RING_CLASSIC_MS : RING_COSMIC_CLOSE_MS;
-    ringMotionTimerRef.current = window.setTimeout(() => {
-      hideSurface();
-      dispatch({ type: "finishRingCloseMotion" });
-    }, closeMs);
-  }, [ringMotion, showRing]);
+    ringMotionTimerRef.current = undefined;
+    if (ringMotion === "prepare") {
+      const frame = window.requestAnimationFrame(() => {
+        dispatch({ type: "startRingOpenMotion" });
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    if (ringMotion === "in") {
+      const openMs = ringStyleRef.current === "classic" ? RING_CLASSIC_OPEN_MS : RING_COSMIC_OPEN_MS;
+      ringMotionTimerRef.current = window.setTimeout(() => {
+        dispatch({ type: "finishRingOpenMotion" });
+      }, openMs + RING_MOTION_FALLBACK_PAD_MS);
+      return () => {
+        window.clearTimeout(ringMotionTimerRef.current);
+        ringMotionTimerRef.current = undefined;
+      };
+    }
+    if (ringMotion === "out") {
+      const closeMs = ringStyleRef.current === "classic" ? RING_CLASSIC_CLOSE_MS : RING_COSMIC_CLOSE_MS;
+      ringMotionTimerRef.current = window.setTimeout(() => {
+        hideSurface();
+        dispatch({ type: "finishRingCloseMotion" });
+      }, closeMs + RING_MOTION_FALLBACK_PAD_MS);
+      return () => {
+        window.clearTimeout(ringMotionTimerRef.current);
+        ringMotionTimerRef.current = undefined;
+      };
+    }
+  }, [ringMotion]);
 
   // Mount-only global listeners that do not depend on view state.
   useEffect(() => {
     const trackAlt = (event: KeyboardEvent) => {
       optionDownRef.current = event.altKey;
       if (event.key !== "Escape") {
-        setMenu((current) => (current ? { ...current, force: event.altKey } : current));
+        setMenu((current) => (current && current.kind === "quit" ? { ...current, force: event.altKey } : current));
       }
     };
     const dismissOnPointerDown = (event: globalThis.PointerEvent) => {
@@ -528,12 +567,7 @@ export function Dock() {
         lastFittedViewRef.current = next.view;
         if (cross) revealRef.current = true;
         if (cross && isRingView(view) && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-          dispatch({ type: "startRingOpenMotion" });
-          window.clearTimeout(ringMotionTimerRef.current);
-          const openMs = ringStyleRef.current === "classic" ? RING_CLASSIC_MS : RING_COSMIC_OPEN_MS;
-          ringMotionTimerRef.current = window.setTimeout(() => {
-            dispatch({ type: "finishRingOpenMotion" });
-          }, openMs);
+          dispatch({ type: "prepareRingOpenMotion" });
         }
         setLayout(next);
       },
@@ -600,6 +634,14 @@ export function Dock() {
     });
   }
 
+  function newFinderWindow(appId: string) {
+    setMenu(null);
+    setFeedback(null);
+    void openNewFinderWindow(appId).catch((error: unknown) => {
+      setFeedback(catalogError(error).message);
+    });
+  }
+
   function openManagement(initialTab?: SettingsTab) {
     if (settingsOpen) {
       if (initialTab && settingsRef.current) {
@@ -643,7 +685,7 @@ export function Dock() {
     clearHoverLabel();
     sortDrag.cancelPendingHold();
     sortDrag.markSuppressClick();
-    showQuitMenu(appId, event.clientX, event.clientY, event.altKey || optionDownRef.current);
+    showAppMenu(appId, event.clientX, event.clientY, event.altKey || optionDownRef.current);
   }
 
   function handleAppClick(event: MouseEvent<HTMLButtonElement>, appId: string) {
@@ -755,7 +797,13 @@ export function Dock() {
     "dock-ring",
     `dock-ring--${ringStyle}`,
     isCosmic ? "is-cosmic" : "",
-    ringMotion === "in" ? "is-opening" : ringMotion === "out" ? "is-closing" : "",
+    ringMotion === "prepare"
+      ? "is-preparing"
+      : ringMotion === "in"
+        ? "is-opening"
+        : ringMotion === "out"
+          ? "is-closing"
+          : "",
   ].filter(Boolean).join(" ");
 
   const activeFocusId = isCosmic && !menuOpen && sortDrag.draggedId === null ? focusedRingAppId : null;
@@ -869,7 +917,7 @@ export function Dock() {
           onPointerMove={(event) => {
             sortDrag.moveSort(event);
             updateParallax(event.clientX, event.clientY);
-            if (ringRef.current) {
+            if (ringRef.current && ringMotion === null) {
               paintScales(ringRef.current, event.clientX, event.clientY, sortDrag.activeDragId());
             }
           }}
@@ -878,24 +926,81 @@ export function Dock() {
           onLostPointerCapture={(event) => sortDrag.finishSort(event, true)}
         >
           <div
-            className="dock-ring-disk"
-            aria-hidden="true"
-            style={{
-              left: layout.center.x - diskRadius,
-              top: layout.center.y - diskRadius,
-              width: diskRadius * 2,
-              height: diskRadius * 2,
+            className="dock-ring-orbit-layer"
+            style={{ transformOrigin: `${layout.center.x}px ${layout.center.y}px` }}
+            onAnimationEnd={(event) => {
+              if (event.target !== event.currentTarget) return;
+              if (event.animationName === "dock-ring-swirl-in" && ringMotion === "in") {
+                dispatch({ type: "finishRingOpenMotion" });
+              } else if (event.animationName === "dock-ring-swirl-out" && ringMotion === "out") {
+                hideSurface();
+                dispatch({ type: "finishRingCloseMotion" });
+              }
             }}
           >
-            <RingStarfield
-              ringStyle={ringStyle}
-              diskRadius={diskRadius}
-              centerSize={centerSize}
-              ringRadii={ringRadii}
-              focusTarget={focusTarget}
-              parallaxRef={parallaxRef}
-              opening={ringMotion === "in"}
-            />
+            <div
+              className="dock-ring-disk"
+              aria-hidden="true"
+              style={{
+                left: layout.center.x - diskRadius,
+                top: layout.center.y - diskRadius,
+                width: diskRadius * 2,
+                height: diskRadius * 2,
+              }}
+            >
+              <RingStarfield
+                ringStyle={ringStyle}
+                diskRadius={diskRadius}
+                centerSize={centerSize}
+                ringRadii={ringRadii}
+                focusTarget={focusTarget}
+                parallaxRef={parallaxRef}
+                opening={ringMotion === "in"}
+              />
+            </div>
+            {visibleApps.map((app, index) => {
+              const point = layout.ring?.[index];
+              if (!point) return null;
+              const dragging = sortDrag.draggedId === app.id;
+              const starFocused = activeFocusId === app.id;
+              const slotStyle: CSSProperties = {
+                left: point.x - ringIcon / 2,
+                top: point.y - ringIcon / 2,
+              };
+              const slotClass = [
+                "dock-ring-slot",
+                dragging ? "dock-slot-gap" : "",
+                starFocused ? "is-star-focused" : "",
+              ].filter(Boolean).join(" ");
+              return (
+                <div
+                  key={app.id}
+                  className={slotClass}
+                  data-dock-id={app.id}
+                  style={slotStyle}
+                >
+                  {!dragging && (
+                    <DockAppButton
+                      app={app}
+                      status={running[app.id] ?? "unknown"}
+                      bouncing={bouncingId === app.id}
+                      onPointerDown={(event) => {
+                        clearHoverLabel();
+                        sortDrag.startSort(event, app.id);
+                      }}
+                      onPointerEnter={() => {
+                        setFocusedRingAppId(app.id);
+                        scheduleHoverLabel(app.id);
+                      }}
+                      onPointerLeave={clearHoverLabel}
+                      onContextMenu={(event) => handleAppContextMenu(event, app.id)}
+                      onClick={(event) => handleAppClick(event, app.id)}
+                      onIconWarning={setFeedback}
+                    />
+                  )}
+                </div>
+              );
+            })}
           </div>
           <button
             type="button"
@@ -916,58 +1021,6 @@ export function Dock() {
           >
             <YinYangBall focus={focusVisual} />
           </button>
-          {visibleApps.map((app, index) => {
-            const point = layout.ring?.[index];
-            if (!point) return null;
-            const dragging = sortDrag.draggedId === app.id;
-            const starFocused = activeFocusId === app.id;
-            const bloom = isCosmic && layout.center
-              ? ringBloomOffsets(point, layout.center)
-              : null;
-            const slotStyle: CSSProperties = {
-              left: point.x - ringIcon / 2,
-              top: point.y - ringIcon / 2,
-              ...(bloom ? {
-                "--bloom-x0": `${bloom.x0.toFixed(1)}px`,
-                "--bloom-y0": `${bloom.y0.toFixed(1)}px`,
-                "--bloom-x1": `${bloom.x1.toFixed(1)}px`,
-                "--bloom-y1": `${bloom.y1.toFixed(1)}px`,
-              } as CSSProperties : {}),
-            };
-            const slotClass = [
-              "dock-ring-slot",
-              dragging ? "dock-slot-gap" : "",
-              starFocused ? "is-star-focused" : "",
-            ].filter(Boolean).join(" ");
-            return (
-              <div
-                key={app.id}
-                className={slotClass}
-                data-dock-id={app.id}
-                style={slotStyle}
-              >
-                {!dragging && (
-                  <DockAppButton
-                    app={app}
-                    status={running[app.id] ?? "unknown"}
-                    bouncing={bouncingId === app.id}
-                    onPointerDown={(event) => {
-                      clearHoverLabel();
-                      sortDrag.startSort(event, app.id);
-                    }}
-                    onPointerEnter={() => {
-                      setFocusedRingAppId(app.id);
-                      scheduleHoverLabel(app.id);
-                    }}
-                    onPointerLeave={clearHoverLabel}
-                    onContextMenu={(event) => handleAppContextMenu(event, app.id)}
-                    onClick={(event) => handleAppClick(event, app.id)}
-                    onIconWarning={setFeedback}
-                  />
-                )}
-              </div>
-            );
-          })}
           {hoveredRingApp && ringLabelStyle && (
             <span className="dock-label dock-label-ring" role="tooltip" style={ringLabelStyle}>
               {hoveredRingApp.name}
@@ -1134,6 +1187,7 @@ export function Dock() {
           key={`${menu.appId}:${menu.x}:${menu.y}`}
           menu={menu}
           onQuit={quitApp}
+          onNewFinderWindow={newFinderWindow}
         />
       )}
       {settingsOpen && layout.panel && (

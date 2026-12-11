@@ -1,6 +1,6 @@
 import { useImperativeHandle, useRef, useState, type Ref } from "react";
 import { ConfirmDialog } from "./components/ConfirmDialog";
-import { catalogError, deleteManagedApp, type AppMetadata } from "./catalog";
+import { catalogError, deleteManagedApp, isFinderApp, type AppMetadata } from "./catalog";
 import { AppEditorPage, type AppEditorHandle } from "./pages/AppEditorPage";
 import { AppListPage } from "./pages/AppListPage";
 import type { AppEntry } from "./types/models";
@@ -86,7 +86,7 @@ export function IconSettings({ ref, apps, loading, loadError, reload }: IconSett
           if (entry) setRoute({ name: "edit", entry });
         }}
         onDelete={(app) => {
-          if (!app.isSelf) setPendingDelete(app);
+          if (!app.isSelf && !isFinderApp(app)) setPendingDelete(app);
         }}
         onChanged={reload}
       />

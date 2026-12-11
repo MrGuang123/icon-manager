@@ -7,7 +7,6 @@ import {
   MAGNIFY_MAX,
   MAGNIFY_RANGE,
   placeOnRing,
-  ringBloomOffsets,
   ringQuietRadius,
   ringSlotIndex,
   ringSlotIndexForLayout,
@@ -98,12 +97,5 @@ assert.equal(
 assert.equal(ringSlotIndexForLayout(twoRings, center, { x: 200, y: 58 }, 12), 12);
 // Crossing well into outer ring switches cleanly to outer ring
 assert.equal(ringSlotIndexForLayout(twoRings, center, { x: 200, y: 25 }, 12), 0);
-
-// Ring bloom offsets pull icons near center with a gentle spiral and settle to (0, 0)
-const bloom = ringBloomOffsets({ x: 200, y: 80 }, center);
-assert.ok(bloom.y0 > 80); // pulled downward toward center (y=200) from top slot (y=80)
-assert.ok(Math.abs(bloom.x0) > 1); // tangential swirl offset
-assert.ok(Math.hypot(bloom.x1, bloom.y1) < Math.hypot(bloom.x0, bloom.y0));
-assert.deepEqual(ringBloomOffsets(center, center), { x0: 0, y0: 0, x1: 0, y1: 0 });
 
 console.log("dock-layout tests passed");

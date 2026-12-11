@@ -17,11 +17,11 @@ mod updater;
 
 use catalog::{
     add_managed_icon, apply_all_managed_icons, apply_managed_icon, check_managed_app_versions,
-    create_managed_app, delete_managed_app, delete_managed_icon, describe_managed_app,
-    dismiss_app_update_notice, list_builtin_icons, list_managed_apps, managed_app_system_icon,
-    managed_icon_faithful_preview, managed_icon_large_preview, managed_icon_preview,
-    normalize_managed_icon, rename_managed_icon, restore_managed_icon, select_managed_icon,
-    update_managed_app,
+    clear_managed_icon_selection, create_managed_app, delete_managed_app, delete_managed_icon,
+    describe_managed_app, dismiss_app_update_notice, list_builtin_icons, list_managed_apps,
+    managed_app_system_icon, managed_icon_faithful_preview, managed_icon_large_preview,
+    managed_icon_preview, normalize_managed_icon, rename_managed_icon, restore_managed_icon,
+    select_managed_icon, update_managed_app,
 };
 use icon::inspect_icon;
 use selection::{inspect_app, inspect_png};
@@ -87,6 +87,7 @@ pub fn run() {
             dock_apps::dock_running_apps,
             dock_apps::launch_dock_app,
             dock_apps::quit_dock_app,
+            dock_apps::open_new_finder_window,
             snippets::list_snippets,
             snippets::create_snippet,
             snippets::update_snippet,
@@ -101,6 +102,7 @@ pub fn run() {
             normalize_managed_icon,
             managed_app_system_icon,
             select_managed_icon,
+            clear_managed_icon_selection,
             add_managed_icon,
             rename_managed_icon,
             delete_managed_icon,

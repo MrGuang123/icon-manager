@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::catalog::SELF_BUNDLE_ID;
+use crate::catalog::{FINDER_BUNDLE_ID, SELF_BUNDLE_ID};
 use crate::error::{AppError, ErrorCode};
 
 /// Bundle identifiers verified from the installed apps on this machine.
@@ -15,6 +15,7 @@ const BUNDLE_DIRECTORIES: &[(&str, &str)] = &[
     ("com.googlecode.iterm2", "iterm2"),
     ("net.kovidgoyal.kitty", "kitty"),
     ("com.google.antigravity", "antigravity"),
+    (FINDER_BUNDLE_ID, "finder"),
     (SELF_BUNDLE_ID, "icon-manager"),
 ];
 

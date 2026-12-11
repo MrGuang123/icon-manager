@@ -24,6 +24,7 @@ html.key-orbit-surface,
 }
 
 .key-orbit-mist-layer,
+.key-orbit-stars-layer,
 .key-orbit-trails-layer,
 .key-orbit-glyphs,
 .key-orbit-lights {
@@ -32,7 +33,14 @@ html.key-orbit-surface,
   pointer-events: none;
 }
 
+.key-orbit-stars-layer {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .key-orbit-mist-layer.is-rear,
+.key-orbit-stars-layer.is-rear,
 .key-orbit-trails-layer.is-rear,
 .key-orbit-glyphs.is-rear {
   -webkit-mask-image: var(--ball-mask);
@@ -43,31 +51,39 @@ html.key-orbit-surface,
   z-index: 0;
 }
 
-.key-orbit-trails-layer.is-rear {
+.key-orbit-stars-layer.is-rear {
   z-index: 1;
 }
 
-.key-orbit-glyphs.is-rear {
+.key-orbit-trails-layer.is-rear {
   z-index: 2;
 }
 
-.key-orbit-mist-layer.is-front {
+.key-orbit-glyphs.is-rear {
   z-index: 3;
+}
+
+.key-orbit-mist-layer.is-front {
+  z-index: 4;
 }
 
 .key-orbit-lights {
   display: block;
-  z-index: 4;
+  z-index: 5;
   width: 100%;
   height: 100%;
 }
 
-.key-orbit-trails-layer.is-front {
+.key-orbit-stars-layer.is-front {
   z-index: 5;
 }
 
-.key-orbit-glyphs.is-front {
+.key-orbit-trails-layer.is-front {
   z-index: 6;
+}
+
+.key-orbit-glyphs.is-front {
+  z-index: 7;
 }
 
 .key-orbit-mist,
@@ -346,6 +362,10 @@ html.key-orbit-surface,
 
   .key-orbit-repeat-badge {
     animation: none;
+  }
+
+  .key-orbit-stars-layer {
+    display: none;
   }
 }
 

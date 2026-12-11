@@ -6,10 +6,13 @@ import {
   applyManagedIcon,
   catalogError,
   checkManagedAppVersions,
+  clearManagedIconSelection,
   deleteManagedIcon,
   describeManagedApp,
   dismissAppUpdateNotice,
   iconNameFromFile,
+  isFinderApp,
+  isSystemProtectedApp,
   managedAppSystemIcon,
   managedIconFaithfulPreview,
   pickManagedIcon,
@@ -65,7 +68,7 @@ type FilterMode = "all" | "pending" | "updated" | "idle";
 type BusyAction = "apply" | "restore" | "add" | "icon";
 
 function hasPendingIconChange(app: AppEntry): boolean {
-  return Boolean(app.selectedIconId && app.selectedIconId !== app.lastAppliedIconId);
+  return !isSystemProtectedApp(app) && Boolean(app.selectedIconId && app.selectedIconId !== app.lastAppliedIconId);
 }
 
 export function AppListPage({
@@ -160,9 +163,31 @@ export function AppListPage({
       await selectManagedIcon(app.id, icon.id);
       await onChanged();
       setFeedback({
-        tone: "info",
-        message: `已选中「${icon.name}」。点击「应用」后才会修改系统图标。`,
+        tone: isSystemProtectedApp(app) ? "success" : "info",
+        message: isSystemProtectedApp(app)
+          ? `已切换为「${icon.name}」，已在自有程序坞中生效（不修改系统图标）。`
+          : `已选中「${icon.name}」。点击「应用」后才会修改系统图标。`,
       });
+    } catch (error) {
+      setFeedback({ tone: "error", message: catalogError(error).message });
+    } finally {
+      setBusyAppId(null);
+      setBusyAction(null);
+    }
+  }
+
+  async function useDefaultForDockOnly(app: AppEntry) {
+    if (!app.selectedIconId || controlsBusy) {
+      return;
+    }
+    setBusyAppId(app.id);
+    setBusyAction("restore");
+    setFeedback(null);
+    try {
+      await clearManagedIconSelection(app.id);
+      await onChanged();
+      setIconRevision((revision) => revision + 1);
+      setFeedback({ tone: "success", message: "已切换为系统默认图标（仅影响自有程序坞）。" });
     } catch (error) {
       setFeedback({ tone: "error", message: catalogError(error).message });
     } finally {
@@ -248,7 +273,9 @@ export function AppListPage({
   }
 
   function openBatchConfirm(onlyUpdated: boolean) {
-    const eligible = orderedApps.filter((app) => app.selectedIconId !== null);
+    const eligible = orderedApps.filter(
+      (app) => app.selectedIconId !== null && !isSystemProtectedApp(app),
+    );
     const defaultSelected = onlyUpdated
       ? eligible.filter((app) => updatedAppIds.has(app.id)).map((app) => app.id)
       : eligible.map((app) => app.id);
@@ -464,7 +491,7 @@ export function AppListPage({
             </Button>
             <Button
               variant="secondary"
-              disabled={controlsBusy || apps.every((app) => !app.selectedIconId)}
+              disabled={controlsBusy || apps.every((app) => !app.selectedIconId || isSystemProtectedApp(app))}
               title="选择并逐个应用已选中图标的应用"
               onClick={() => openBatchConfirm(false)}
             >
@@ -651,6 +678,8 @@ export function AppListPage({
               {filteredApps.map((app) => {
                 const expanded = expandedId === app.id;
                 const devSelfMode = app.isSelf && !app.appPath;
+                const systemProtected = !app.isSelf && isSystemProtectedApp(app);
+                const finderApp = !app.isSelf && isFinderApp(app);
                 const versionStatus = versionMap.get(app.id);
                 const appMayHaveUpdated = Boolean(versionStatus?.mayHaveUpdated);
                 return (
@@ -677,6 +706,14 @@ export function AppListPage({
                           <span className="app-name-row">
                             <span className="app-name">{app.name}</span>
                             {app.isSelf ? <span className="self-badge">本应用</span> : null}
+                            {systemProtected ? (
+                              <span
+                                className="dock-only-badge"
+                                title="受 macOS 系统保护，自定义图标仅在 Icon Manager 自有程序坞中生效"
+                              >
+                                仅程序坞
+                              </span>
+                            ) : null}
                           </span>
                           <span className="app-subline">
                             <AppStatus app={app} />
@@ -692,13 +729,15 @@ export function AppListPage({
                             <span className="app-state-text">
                               {devSelfMode
                                 ? "开发模式：打包后将自动指向 Icon Manager.app"
-                                : app.selectedIconId && app.lastAppliedIconId && app.selectedIconId !== app.lastAppliedIconId
-                                  ? "已选新图标，点击「应用」后生效"
-                                  : app.lastAppliedIconId
-                                    ? "不代表系统当前一定仍在使用该图标"
-                                    : app.selectedIconId
-                                      ? "已选中，尚未应用到系统"
-                                      : "尚未选择图标"}
+                                : systemProtected
+                                  ? "自定义图标仅在自有程序坞生效，不修改系统图标"
+                                  : app.selectedIconId && app.lastAppliedIconId && app.selectedIconId !== app.lastAppliedIconId
+                                    ? "已选新图标，点击「应用」后生效"
+                                    : app.lastAppliedIconId
+                                      ? "不代表系统当前一定仍在使用该图标"
+                                      : app.selectedIconId
+                                        ? "已选中，尚未应用到系统"
+                                        : "尚未选择图标"}
                             </span>
                           </span>
                         </span>
@@ -715,30 +754,46 @@ export function AppListPage({
                             忽略
                           </button>
                         ) : null}
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={controlsBusy}
-                          title="清除本工具设置的图标，恢复应用自带图标"
-                          onClick={() => setConfirm({ kind: "restore", app })}
-                        >
-                          {busyAppId === app.id && busyAction === "restore" ? "正在恢复…" : "恢复"}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant={hasPendingIconChange(app) ? "primary" : "secondary"}
-                          disabled={controlsBusy || !app.selectedIconId}
-                          title={
-                            hasPendingIconChange(app)
-                              ? "把新选中的图标应用到系统"
-                              : app.selectedIconId
-                                ? "把选中的图标应用到系统"
-                                : "请先展开并选中一张图标"
-                          }
-                          onClick={() => void applySelected(app)}
-                        >
-                          {busyAppId === app.id && busyAction === "apply" ? "正在应用…" : "应用"}
-                        </Button>
+                        {systemProtected ? (
+                          app.selectedIconId ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={controlsBusy}
+                              title="恢复在自有程序坞中显示系统默认图标"
+                              onClick={() => void useDefaultForDockOnly(app)}
+                            >
+                              {busyAppId === app.id && busyAction === "restore" ? "切换中…" : "使用默认"}
+                            </Button>
+                          ) : null
+                        ) : (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={controlsBusy}
+                              title="清除本工具设置的图标，恢复应用自带图标"
+                              onClick={() => setConfirm({ kind: "restore", app })}
+                            >
+                              {busyAppId === app.id && busyAction === "restore" ? "正在恢复…" : "恢复"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={hasPendingIconChange(app) ? "primary" : "secondary"}
+                              disabled={controlsBusy || !app.selectedIconId}
+                              title={
+                                hasPendingIconChange(app)
+                                  ? "把新选中的图标应用到系统"
+                                  : app.selectedIconId
+                                    ? "把选中的图标应用到系统"
+                                    : "请先展开并选中一张图标"
+                              }
+                              onClick={() => void applySelected(app)}
+                            >
+                              {busyAppId === app.id && busyAction === "apply" ? "正在应用…" : "应用"}
+                            </Button>
+                          </>
+                        )}
                         <Button
                           size="icon-sm"
                           variant="ghost"
@@ -770,7 +825,11 @@ export function AppListPage({
                               <span className="mini-label">图标库</span>
                               <span className="count-badge count-badge-sm">{app.icons.length}</span>
                             </div>
-                            <p className="hint-text">点击缩略图只会选中，不会修改系统。</p>
+                            <p className="hint-text">
+                              {systemProtected
+                                ? "点击缩略图即在自有程序坞中生效，不会修改系统图标。"
+                                : "点击缩略图只会选中，不会修改系统。"}
+                            </p>
                           </div>
 
                           {app.icons.length === 0 ? (
@@ -791,7 +850,8 @@ export function AppListPage({
                                   appId={app.id}
                                   icon={icon}
                                   selected={app.selectedIconId === icon.id}
-                                  applied={app.lastAppliedIconId === icon.id}
+                                  applied={!systemProtected && app.lastAppliedIconId === icon.id}
+                                  dockOnly={systemProtected}
                                   disabled={controlsBusy}
                                   active={expanded}
                                   onSelect={() => void chooseIcon(app, icon)}
@@ -830,7 +890,7 @@ export function AppListPage({
                               编辑
                             </Button>
                             <span className="flex-1" />
-                            {!app.isSelf ? (
+                            {!app.isSelf && !finderApp ? (
                               <Button
                                 size="sm"
                                 variant="danger"
@@ -849,9 +909,13 @@ export function AppListPage({
                               ? devSelfMode
                                 ? "开发模式下可先增删、选中并保存本应用图标；打包后的 .app 才支持实际替换与恢复。悬浮球阴阳球外观保持不变。"
                                 : "对本应用点击「应用」将替换当前 .app 图标并同步更新系统程序坞图标，不影响悬浮球阴阳球。"
-                              : app.lastAppliedIconId
-                                ? "行首图标来自上次成功记录；它不代表系统中当前正在显示的图标。"
-                                : "行首图标由系统读取；选中的图标仅在点击应用后设置。"}
+                              : systemProtected
+                                ? finderApp
+                                  ? "访达受 macOS 系统保护，选中的图标会直接在自有程序坞与圆环中生效，不会修改系统图标。右键程序坞里的访达可快速「新建访达窗口」。"
+                                  : "该应用受 macOS 系统保护，选中的图标会直接在自有程序坞与圆环中生效，不会修改系统图标。"
+                                : app.lastAppliedIconId
+                                  ? "行首图标来自上次成功记录；它不代表系统中当前正在显示的图标。"
+                                  : "行首图标由系统读取；选中的图标仅在点击应用后设置。"}
                           </p>
                         </div>
                       </div>
@@ -887,7 +951,7 @@ export function AppListPage({
             </>
           ) : confirm?.kind === "batch" ? (
             <BatchConfirmChecklist
-              apps={orderedApps.filter((app) => app.selectedIconId !== null)}
+              apps={orderedApps.filter((app) => app.selectedIconId !== null && !isSystemProtectedApp(app))}
               updatedAppIds={updatedAppIds}
               selectedIds={confirm.selectedIds}
               onChange={(nextIds) => setConfirm({ kind: "batch", selectedIds: nextIds })}
@@ -924,7 +988,7 @@ export function AppListPage({
 }
 
 function RowIcon({ app, revision }: { app: AppEntry; revision: number }) {
-  const iconId = app.lastAppliedIconId;
+  const iconId = isSystemProtectedApp(app) ? app.selectedIconId : app.lastAppliedIconId;
   const [preview, setPreview] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -971,6 +1035,25 @@ function RowIcon({ app, revision }: { app: AppEntry; revision: number }) {
 }
 
 function AppStatus({ app }: { app: AppEntry }) {
+  if (!app.isSelf && isSystemProtectedApp(app)) {
+    if (app.selectedIconId) {
+      return (
+        <span
+          className="status-pill status-applied"
+          title="受 macOS 系统保护，选中的自定义图标已自动在 Icon Manager 自有程序坞中生效。"
+        >
+          <span className="status-dot" aria-hidden="true" />
+          自有程序坞已生效
+        </span>
+      );
+    }
+    return (
+      <span className="status-pill status-idle" title="当前在自有程序坞中使用系统默认图标。">
+        <span className="status-dot" aria-hidden="true" />
+        使用系统默认图标
+      </span>
+    );
+  }
   if (app.selectedIconId && app.lastAppliedIconId && app.selectedIconId !== app.lastAppliedIconId) {
     return (
       <span
@@ -1014,6 +1097,7 @@ function IconChoice({
   icon,
   selected,
   applied,
+  dockOnly,
   disabled,
   active,
   onSelect,
@@ -1026,6 +1110,7 @@ function IconChoice({
   icon: IconEntry;
   selected: boolean;
   applied: boolean;
+  dockOnly: boolean;
   disabled: boolean;
   active: boolean;
   onSelect: () => void;
@@ -1086,13 +1171,17 @@ function IconChoice({
     }
   }
 
-  const stateSummary = selected && applied
-    ? "已选中且为上次应用"
-    : selected
-      ? "已选中"
-      : applied
-        ? "上次应用"
-        : "点击选中";
+  const stateSummary = dockOnly
+    ? selected
+      ? "自有程序坞已生效"
+      : "点击切换为程序坞图标"
+    : selected && applied
+      ? "已选中且为上次应用"
+      : selected
+        ? "已选中"
+        : applied
+          ? "上次应用"
+          : "点击选中";
   const assessment = paddingAssessment(contentRatio);
   const sizeWarn = assessment && assessment.kind !== "normal" ? assessment : null;
 
@@ -1118,16 +1207,18 @@ function IconChoice({
         >
           <ZoomInIcon width={12} height={12} />
         </button>
-        <button
-          type="button"
-          className="icon-card-action"
-          title="应用此图标（会立即修改系统图标）"
-          aria-label={`应用图标 ${icon.name}`}
-          disabled={disabled}
-          onClick={onApply}
-        >
-          <CheckCircleIcon width={12} height={12} />
-        </button>
+        {!dockOnly ? (
+          <button
+            type="button"
+            className="icon-card-action"
+            title="应用此图标（会立即修改系统图标）"
+            aria-label={`应用图标 ${icon.name}`}
+            disabled={disabled}
+            onClick={onApply}
+          >
+            <CheckCircleIcon width={12} height={12} />
+          </button>
+        ) : null}
         <button
           type="button"
           className="icon-card-action"

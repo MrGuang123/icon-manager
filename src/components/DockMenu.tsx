@@ -4,20 +4,32 @@ export type DockMenuState = {
   appId: string;
   x: number;
   y: number;
+  kind: "quit" | "finder";
   force: boolean;
 };
 
 type DockMenuProps = {
   menu: DockMenuState;
   onQuit: (appId: string, force: boolean) => void;
+  onNewFinderWindow: (appId: string) => void;
 };
 
-export function DockMenu({ menu, onQuit }: DockMenuProps) {
+export function DockMenu({ menu, onQuit, onNewFinderWindow }: DockMenuProps) {
   const [hover, setHover] = useState(false);
   const [pressed, setPressed] = useState(false);
 
+  const label = menu.kind === "finder"
+    ? "新建访达窗口"
+    : menu.force
+      ? "强制退出"
+      : "退出";
+
   return (
-    <div className="dock-menu" role="menu" style={{ left: menu.x, top: menu.y }}>
+    <div
+      className={menu.y < 52 ? "dock-menu dock-menu-below" : "dock-menu"}
+      role="menu"
+      style={{ left: menu.x, top: menu.y }}
+    >
       <button
         type="button"
         role="menuitem"
@@ -29,9 +41,15 @@ export function DockMenu({ menu, onQuit }: DockMenuProps) {
         }}
         onPointerDown={() => setPressed(true)}
         onPointerUp={() => setPressed(false)}
-        onClick={() => onQuit(menu.appId, menu.force)}
+        onClick={() => {
+          if (menu.kind === "finder") {
+            onNewFinderWindow(menu.appId);
+          } else {
+            onQuit(menu.appId, menu.force);
+          }
+        }}
       >
-        {menu.force ? "强制退出" : "退出"}
+        {label}
       </button>
     </div>
   );

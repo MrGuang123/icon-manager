@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
-import { memo, useEffect, useState, type CSSProperties } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { DEFAULT_DOCK_METRICS } from "./dock-layout";
 import {
   computeMistOpacity,
@@ -35,6 +35,14 @@ import {
   type KeyOrbitThemePreset,
   type Rgb,
 } from "./key-orbit-themes";
+import {
+  drawStarLayer,
+  pruneExpiredSparks,
+  sampleOrbitStars,
+  spawnKeySparks,
+  type RenderedStar,
+  type SparkStar,
+} from "./key-orbit-stars";
 import "./key-orbit.css";
 
 const ENTER_MS = 115;
@@ -288,6 +296,9 @@ function GlyphLayer({
 
 export function KeyOrbit() {
   const [frame, setFrame] = useState<OrbitFrame | null>(null);
+  const rearStarsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const frontStarsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const starsToDrawRef = useRef<RenderedStar[]>([]);
 
   useEffect(() => {
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -296,6 +307,7 @@ export function KeyOrbit() {
     let layout: KeyOrbitLayout | null = null;
     let track: ReturnType<typeof makeOrbitTrack> | null = null;
     let glyphs: OrbitGlyph[] = [];
+    let sparks: SparkStar[] = [];
     let id = 0;
     let mistStartedAt = 0;
     let mistEndsAt = 0;
@@ -336,14 +348,19 @@ export function KeyOrbit() {
       if (!layout || !track || disposed) return;
 
       startIdleGlide(now);
+      sparks = pruneExpiredSparks(sparks, now);
       glyphs = visibleGlyphs(glyphs, now);
-      if (glyphs.length === 0 && now >= mistEndsAt + MIST_FADE_MS) {
+      if (glyphs.length === 0 && now >= mistEndsAt + MIST_FADE_MS && sparks.length === 0) {
+        starsToDrawRef.current = [];
         setFrame(null);
         scheduleIdleHide();
         return;
       }
 
       const mistOpacity = computeMistOpacity(now, mistStartedAt, mistEndsAt, MIST_FADE_MS);
+      starsToDrawRef.current = reducedMotion.matches
+        ? []
+        : sampleOrbitStars(track, layout, sparks, now, mistOpacity);
       const currentTrack = track;
       const trails: OrbitTrail[] = [];
       const renderedGlyphs: RenderedGlyph[] = glyphs.map((item) => {
@@ -404,6 +421,8 @@ export function KeyOrbit() {
     function clear() {
       cancelIdleHide();
       glyphs = [];
+      sparks = [];
+      starsToDrawRef.current = [];
       mistStartedAt = 0;
       mistEndsAt = 0;
       lastInputAt = null;
@@ -460,6 +479,13 @@ export function KeyOrbit() {
               combineRepeats: layout.combineRepeats ?? false,
             },
           );
+          if (!reducedMotion.matches && payload.kind !== "lock") {
+            const isMod =
+              payload.kind === "modifier"
+              || payload.kind === "combo"
+              || MODIFIER_GLYPHS.has(payload.glyph);
+            sparks = spawnKeySparks(sparks, track, now, isMod, fontScale, id);
+          }
           requestPaint();
         }).then(retainSubscription),
         view.listen("key-orbit-clear", () => {
@@ -486,6 +512,13 @@ export function KeyOrbit() {
     });
     return dispose;
   }, []);
+
+  useLayoutEffect(() => {
+    if (!frame) return;
+    const theme = getKeyOrbitTheme(frame.layout.theme);
+    drawStarLayer(rearStarsCanvasRef.current, starsToDrawRef.current, true, theme);
+    drawStarLayer(frontStarsCanvasRef.current, starsToDrawRef.current, false, theme);
+  }, [frame]);
 
   if (!frame) return null;
   const { layout, track, mistOpacity, lights, trails, glyphs } = frame;
@@ -524,6 +557,7 @@ export function KeyOrbit() {
           highlight={theme.mistRear.highlight}
         />
       </div>
+      <canvas ref={rearStarsCanvasRef} className="key-orbit-stars-layer is-rear" />
       <OrbitTrails layer="rear" trails={rearTrails} theme={theme} />
       <GlyphLayer layer="rear" glyphs={rearGlyphs} theme={theme} />
       <div className="key-orbit-mist-layer is-front" style={{ opacity: mistOpacity }}>
@@ -535,6 +569,7 @@ export function KeyOrbit() {
         />
       </div>
       <OrbitLights path={track.wakePath} lights={lights} />
+      <canvas ref={frontStarsCanvasRef} className="key-orbit-stars-layer is-front" />
       <OrbitTrails layer="front" trails={frontTrails} theme={theme} />
       <GlyphLayer layer="front" glyphs={frontGlyphs} theme={theme} />
     </div>

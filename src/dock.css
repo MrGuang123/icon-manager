@@ -228,6 +228,10 @@ html.dock-surface,
   transform: translateY(calc(-100% - 8px));
 }
 
+.dock-menu.dock-menu-below {
+  transform: translateY(8px);
+}
+
 .dock-menu button {
   width: 100%;
   padding: 6px 10px;
@@ -344,9 +348,10 @@ html.dock-surface,
 
 @media (prefers-reduced-motion: reduce) {
   .dock-app-bouncing .dock-app-art,
-  .dock-ring.is-opening,
-  .dock-ring.is-closing,
-  .dock-ring.is-cosmic.is-opening .dock-ring-slot,
+  .dock-ring.is-opening .dock-ring-orbit-layer,
+  .dock-ring.is-closing .dock-ring-orbit-layer,
+  .dock-ring.is-opening .dock-ring-slot,
+  .dock-ring.is-closing .dock-ring-slot,
   .yin-yang-spin,
   .ring-star-twinkle,
   .ring-meteor,
@@ -397,33 +402,95 @@ html.dock-surface,
   transform-origin: center;
 }
 
-.dock-ring.is-opening {
-  animation: dock-ring-in 180ms cubic-bezier(0.2, 0.85, 0.2, 1);
+.dock-ring-orbit-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
 }
 
-.dock-ring.is-closing {
-  animation: dock-ring-out 180ms ease-in forwards;
+.dock-ring.is-preparing .dock-ring-orbit-layer {
+  opacity: 0;
+  transform: rotate(-42deg) scale(0.28);
 }
 
-@keyframes dock-ring-in {
+.dock-ring.is-preparing .dock-ring-slot {
+  transform: rotate(42deg);
+}
+
+.dock-ring.is-opening .dock-ring-orbit-layer {
+  will-change: transform, opacity;
+  animation: dock-ring-swirl-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dock-ring.is-cosmic.is-opening .dock-ring-orbit-layer {
+  animation-duration: 240ms;
+}
+
+.dock-ring.is-opening .dock-ring-slot {
+  will-change: transform;
+  animation: dock-ring-slot-counter-in 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.dock-ring.is-cosmic.is-opening .dock-ring-slot {
+  animation-duration: 240ms;
+}
+
+.dock-ring.is-closing .dock-ring-orbit-layer {
+  will-change: transform, opacity;
+  animation: dock-ring-swirl-out 170ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+}
+
+.dock-ring.is-cosmic.is-closing .dock-ring-orbit-layer {
+  animation-duration: 190ms;
+}
+
+.dock-ring.is-closing .dock-ring-slot {
+  will-change: transform;
+  animation: dock-ring-slot-counter-out 170ms cubic-bezier(0.32, 0, 0.67, 0) forwards;
+}
+
+.dock-ring.is-cosmic.is-closing .dock-ring-slot {
+  animation-duration: 190ms;
+}
+
+@keyframes dock-ring-swirl-in {
   from {
     opacity: 0;
-    transform: scale(0.45);
+    transform: rotate(-42deg) scale(0.28);
   }
   to {
     opacity: 1;
-    transform: scale(1);
+    transform: rotate(0deg) scale(1);
   }
 }
 
-@keyframes dock-ring-out {
+@keyframes dock-ring-slot-counter-in {
+  from {
+    transform: rotate(42deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes dock-ring-swirl-out {
   from {
     opacity: 1;
-    transform: scale(1);
+    transform: rotate(0deg) scale(1);
   }
   to {
     opacity: 0;
-    transform: scale(0.45);
+    transform: rotate(-36deg) scale(0.28);
+  }
+}
+
+@keyframes dock-ring-slot-counter-out {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(36deg);
   }
 }
 
@@ -435,15 +502,13 @@ html.dock-surface,
   border-radius: 50%;
   background: radial-gradient(
     circle,
-    rgba(14, 11, 8, 0.14) 26%,
-    rgba(14, 11, 8, 0.44) 72%,
-    rgba(14, 11, 8, 0.3) 100%
+    rgba(14, 11, 8, 0.36) 26%,
+    rgba(14, 11, 8, 0.72) 72%,
+    rgba(14, 11, 8, 0.56) 100%
   );
   box-shadow:
     inset 0 0 0 1px rgba(var(--gold-rgb), 0.26),
     0 6px 24px rgba(0, 0, 0, 0.24);
-  backdrop-filter: blur(7px);
-  -webkit-backdrop-filter: blur(7px);
   pointer-events: none;
 }
 
@@ -635,56 +700,18 @@ html.dock-surface,
   border-radius: 50%;
   border: 1.25px solid rgba(244, 216, 140, 0.62);
   box-shadow: inset 0 0 14px rgba(244, 216, 140, 0.22);
-  animation: ring-bloom-wave 260ms cubic-bezier(0.18, 0.88, 0.24, 1) forwards;
+  animation: ring-bloom-wave 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
   pointer-events: none;
 }
 
 @keyframes ring-bloom-wave {
   from {
     opacity: 0.82;
-    transform: scale(0.18);
+    transform: scale(0.26);
   }
   to {
     opacity: 0;
     transform: scale(1.04);
-  }
-}
-
-.dock-ring.is-cosmic.is-opening {
-  animation: dock-ring-cosmic-in 260ms cubic-bezier(0.18, 0.88, 0.24, 1);
-}
-
-.dock-ring.is-cosmic.is-closing {
-  animation: dock-ring-out 170ms ease-in forwards;
-}
-
-@keyframes dock-ring-cosmic-in {
-  from {
-    opacity: 0;
-    transform: scale(0.55);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-.dock-ring.is-cosmic.is-opening .dock-ring-slot {
-  animation: ring-slot-bloom 260ms cubic-bezier(0.18, 0.88, 0.24, 1) backwards;
-}
-
-@keyframes ring-slot-bloom {
-  from {
-    opacity: 0;
-    transform: translate3d(var(--bloom-x0, 0px), var(--bloom-y0, 0px), 0) scale(0.32);
-  }
-  48% {
-    opacity: 0.92;
-    transform: translate3d(var(--bloom-x1, 0px), var(--bloom-y1, 0px), 0) scale(0.86);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -732,6 +759,7 @@ html.dock-surface,
   z-index: 1;
   width: var(--ring-icon, 64px);
   height: var(--ring-icon, 64px);
+  pointer-events: auto;
 }
 
 .dock-ring .dock-app {

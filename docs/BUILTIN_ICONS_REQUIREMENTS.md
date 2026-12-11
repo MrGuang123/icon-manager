@@ -30,6 +30,7 @@
 | `iterm2` | iTerm2 | 7 PNG |
 | `kitty` | Kitty | 7 PNG |
 | `antigravity` | Antigravity | 7 PNG |
+| `finder` | Finder（访达） | 7 PNG |
 | `icon-manager` | Icon Manager（自身） | 11 PNG（方案 4：方标核心 + 双向星轨环，已全部入库并替换默认包图标） |
 
 上述目录用途已由用户确认。从本机 `/Applications` 读到并用于自动匹配的 Bundle Identifier 是（2026-11-25 补充核实 `Antigravity.app`，并新增 Icon Manager 自身内置目录）：
@@ -45,6 +46,7 @@
 | `iterm2` | `com.googlecode.iterm2` |
 | `kitty` | `net.kovidgoyal.kitty` |
 | `antigravity` | `com.google.antigravity` |
+| `finder` | `com.apple.finder` |
 | `icon-manager` | `com.iconmanager.desktop`（已注册于 `builtin.rs`；`src-tauri/icons/` 默认应用包图标已由 `奢华黑金换标星环.png` 重新生成） |
 
 `icon-manager` 已入库套系（11 张，1024×1024 RGBA 透明背景 macOS 圆角方标 PNG，统一采用**方案 4：方标核心 + 双向星轨环**）：

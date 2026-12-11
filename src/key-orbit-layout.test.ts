@@ -30,6 +30,16 @@ import {
   type OrbitGlyph,
 } from "./key-orbit-layout.ts";
 import { getKeyOrbitTheme, KEY_ORBIT_THEMES } from "./key-orbit-themes.ts";
+import {
+  AMBIENT_STAR_COUNT,
+  MAX_SPARK_STARS,
+  pruneExpiredSparks,
+  sampleOrbitStars,
+  SPARK_MAX_LIFE_MS,
+  SPARKS_PER_KEY,
+  spawnKeySparks,
+  type SparkStar,
+} from "./key-orbit-stars.ts";
 
 const layout = {
   centerX: 90,
@@ -335,5 +345,32 @@ assert.ok(glyphHalfSpan("⇧⌘A", 1, "combo") > glyphHalfSpan("A", 1, "normal")
 assert.ok(glyphHalfSpan("A", 1.2) > glyphHalfSpan("A", 1));
 assert.equal(orbitTimings(1500).lifetimeMs, 1500);
 assert.equal(orbitTimings(3000).lifetimeMs, 3000);
+
+// Option C stardust: ambient stars split across front/rear layers when visible, 0 when faded out.
+const ambientActive = sampleOrbitStars(track, layout, [], 500, 1);
+assert.equal(ambientActive.length, AMBIENT_STAR_COUNT);
+assert.ok(ambientActive.some((star) => star.rear));
+assert.ok(ambientActive.some((star) => !star.rear));
+assert.equal(sampleOrbitStars(track, layout, [], 500, 0).length, 0);
+
+// Key-triggered sparks spawn SPARKS_PER_KEY per hit, respect MAX_SPARK_STARS cap, drift, and expire.
+let sparks: SparkStar[] = [];
+for (let burst = 1; burst <= 15; burst += 1) {
+  sparks = spawnKeySparks(sparks, track, burst * 20, burst === 15, 1, burst);
+  assert.ok(sparks.length <= MAX_SPARK_STARS);
+}
+assert.equal(sparks.length, MAX_SPARK_STARS);
+const singleBurst = spawnKeySparks([], track, 1000, true, 1, 1);
+assert.equal(singleBurst.length, SPARKS_PER_KEY);
+assert.ok(singleBurst.every((spark) => spark.modifier));
+const sparkEarly = sampleOrbitStars(track, layout, singleBurst, 1050, 0);
+const sparkLater = sampleOrbitStars(track, layout, singleBurst, 1450, 0);
+assert.equal(sparkEarly.length, SPARKS_PER_KEY);
+assert.equal(sparkLater.length, SPARKS_PER_KEY);
+assert.ok(
+  Math.hypot(sparkLater[0].x - sparkEarly[0].x, sparkLater[0].y - sparkEarly[0].y) > 0.5,
+);
+assert.equal(pruneExpiredSparks(singleBurst, 1000 + SPARK_MAX_LIFE_MS).length, 0);
+assert.equal(sampleOrbitStars(track, layout, singleBurst, 1000 + SPARK_MAX_LIFE_MS, 0).length, 0);
 
 console.log("key-orbit-layout tests passed");

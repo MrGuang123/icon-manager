@@ -4,5 +4,7 @@
 <dict>
   <key>NSAppBundlesUsageDescription</key>
   <string>仅在您手动应用、批量应用或恢复图标时，Icon Manager 需要修改所选应用。</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>仅在您手动点击「新建访达窗口」时，Icon Manager 需要请求访达打开新窗口。</string>
 </dict>
 </plist>

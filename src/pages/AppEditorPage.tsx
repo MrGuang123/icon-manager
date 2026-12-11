@@ -5,6 +5,8 @@ import {
   describeManagedApp,
   iconNameFromFile,
   inspectManagedIcon,
+  isFinderApp,
+  isSystemProtectedApp,
   listBuiltinIcons,
   managedIconFaithfulPreview,
   pickManagedApp,
@@ -84,9 +86,12 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
   const [busy, setBusy] = useState<BusyState>(null);
 
   const isSelf = mode === "edit" && Boolean(app?.isSelf);
+  const isFinder = mode === "edit" && Boolean(app && !app.isSelf && isFinderApp(app));
+  const targetLocked = isSelf || isFinder;
+  const isSystemProtected = !isSelf && isSystemProtectedApp({ path: appPath, bundleId });
   const isBusy = busy !== null || loadingIcons;
   const displayedIconCount = (loadingIcons && app ? app.icons.length : icons.length) + (mode === "create" ? bundledIcons.length : 0);
-  const canSave = (isSelf || Boolean(appPath)) && (mode === "create" || icons.length > 0);
+  const canSave = (targetLocked || Boolean(appPath)) && (mode === "create" || isFinder || icons.length > 0);
   const dirty = mode === "create"
     ? Boolean(appPath || icons.length)
     : appPath !== initialPath || (!loadingIcons && (
@@ -287,8 +292,13 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
       return;
     }
     if (appPaths.length > 0) {
-      if (isSelf) {
-        setFeedback({ tone: "info", message: "本应用记录已锁定目标应用，不支持替换为其他 .app。" });
+      if (targetLocked) {
+        setFeedback({
+          tone: "info",
+          message: isSelf
+            ? "本应用记录已锁定目标应用，不支持替换为其他 .app。"
+            : "内置访达记录已锁定目标应用，不支持替换为其他 .app。",
+        });
       } else {
         await applyDroppedApp(appPaths[0]);
       }
@@ -301,19 +311,21 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
   const { dragging, kinds } = useFileDrop((paths) => void handleDrop(paths), !isBusy);
   useImperativeHandle(ref, () => ({ dirty, busy: busy !== null || dragging, save }));
   const dropTitle =
-    !isSelf && kinds.apps > 0 && kinds.pngs > 0
+    !targetLocked && kinds.apps > 0 && kinds.pngs > 0
       ? "松开以填入应用和图标"
-      : !isSelf && kinds.apps > 0
+      : !targetLocked && kinds.apps > 0
         ? "松开以填入应用"
         : kinds.pngs > 0
           ? `松开以添加 ${kinds.pngs} 张图标`
           : "当前编辑页已锁定目标应用";
   const dropDetail =
-    !isSelf && kinds.apps > 0
+    !targetLocked && kinds.apps > 0
       ? "会自动读取应用名称和 Bundle Identifier。"
       : kinds.pngs > 0
         ? "图标会先加入草稿，点击保存后才写入本地图标库。"
-        : "本应用记录不支持改绑为其他 .app，请拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF 图标。";
+        : isSelf
+          ? "本应用记录不支持改绑为其他 .app，请拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF 图标。"
+          : "内置访达记录不支持改绑为其他 .app，请拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF 图标。";
 
   function removeIcon(icon: DraftIcon) {
     setIcons((current) => current.filter((item) => item.key !== icon.key));
@@ -337,13 +349,13 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
 
   async function save(): Promise<boolean> {
     if (isBusy) return false;
-    if (!isSelf && !appPath) {
+    if (!targetLocked && !appPath) {
       return saveError("请先选择一个应用程序。");
     }
     if (mode === "edit" && !app) {
       return saveError("找不到要编辑的应用，请返回列表后重试。");
     }
-    if (mode === "edit" && icons.length === 0) {
+    if (mode === "edit" && !isFinder && icons.length === 0) {
       return saveError("请至少保留一张图标。");
     }
     setBusy("save");
@@ -394,11 +406,15 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                 <p className="section-desc">
                   {isSelf
                     ? "本应用目标已自动锁定，不支持更改为其他应用。"
-                    : "选择或拖入一个 macOS 应用包（.app）。"}
+                    : isFinder
+                      ? "内置访达目标已锁定，不支持更改为其他应用。"
+                      : "选择或拖入一个 macOS 应用包（.app）。"}
                 </p>
               </div>
-              {isSelf ? (
-                <span className="self-badge self-badge-lock">本应用 · 已锁定</span>
+              {targetLocked ? (
+                <span className="self-badge self-badge-lock">
+                  {isSelf ? "本应用 · 已锁定" : "内置访达 · 已锁定"}
+                </span>
               ) : (
                 <Button
                   variant="secondary"
@@ -413,7 +429,7 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
               )}
             </div>
 
-            <div className={`app-target ${isSelf || appPath ? "is-set" : ""}`}>
+            <div className={`app-target ${targetLocked || appPath ? "is-set" : ""}`}>
               <span className="app-target-icon" aria-hidden="true">
                 <FolderIcon width={22} height={22} />
               </span>
@@ -426,8 +442,14 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                 </p>
                 <p className="bundle-line">{bundleId ?? "无 Bundle Identifier"}</p>
               </div>
-              <span className="drop-hint">{isSelf ? "自动定位" : "拖入 .app"}</span>
+              <span className="drop-hint">{isSelf ? "自动定位" : isFinder ? "系统内置" : "拖入 .app"}</span>
             </div>
+            {isSystemProtected ? (
+              <p className="hint-text mt-3">
+                该应用受 macOS 系统保护，无法修改系统图标；保存并选中图标后，会直接在 Icon Manager 自有程序坞与圆环中生效
+                {isFinderApp({ path: appPath, bundleId }) ? "，右键程序坞里的访达还可「新建访达窗口」" : ""}。
+              </p>
+            ) : null}
           </div>
 
           <div className="form-card">
@@ -488,7 +510,9 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
                     ? "有对应素材时会在保存时自动加入。"
                     : mode === "create"
                       ? "可以先保存应用，之后在列表里添加图标。也可以现在拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF。"
-                      : "拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF，或点击「添加图标」。编辑时至少保留一张图标。"}
+                      : isFinder
+                        ? "拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF，或点击「添加图标」。访达不保留自定义图标时会使用系统默认图标。"
+                        : "拖入 PNG、ICNS、JPG、WebP、HEIC 或 TIFF，或点击「添加图标」。编辑时至少保留一张图标。"}
                 </p>
                 <Button variant="secondary" size="sm" disabled={isBusy} onClick={() => void addPngs()}>
                   <PlusIcon width={14} height={14} />
@@ -528,7 +552,11 @@ export function AppEditorPage({ ref, mode, app, draftApp, onCancel, onSaved }: A
           <div className="editor-actions">
             <p className="editor-action-hint">
               <InfoIcon width={14} height={14} />
-              <span>保存后回到列表点击「应用」，才会修改系统图标。</span>
+              <span>
+                {isSystemProtected
+                  ? "保存后选中图标即可在自有程序坞中生效，不会修改系统图标。"
+                  : "保存后回到列表点击「应用」，才会修改系统图标。"}
+              </span>
             </p>
             <div className="editor-action-buttons">
               <Button variant="ghost" onClick={onCancel} disabled={isBusy}>

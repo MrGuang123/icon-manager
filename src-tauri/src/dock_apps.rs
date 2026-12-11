@@ -2,9 +2,9 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
@@ -325,6 +325,12 @@ pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), 
                 "不能通过程序坞右键菜单退出 Icon Manager。",
             ));
         }
+        if crate::catalog::is_finder_app(&entry.app_path, entry.bundle_id.as_deref()) {
+            return Err(AppError::new(
+                ErrorCode::DockQuitFailed,
+                "访达是系统常驻应用，不支持通过程序坞退出。",
+            ));
+        }
         let path = saved_path(entry)?;
         let workspace = NSWorkspace::sharedWorkspace();
         let snapshot = running_snapshot(&workspace);
@@ -361,6 +367,93 @@ pub fn quit_dock_app(app: AppHandle, app_id: String, force: bool) -> Result<(), 
             ))
         }
     })
+}
+
+fn validate_finder_entry(entry: &AppEntry) -> Result<(), AppError> {
+    if entry.is_self || !crate::catalog::is_finder_app(&entry.app_path, entry.bundle_id.as_deref()) {
+        return Err(AppError::new(
+            ErrorCode::DockTargetInvalid,
+            "只有访达记录支持新建访达窗口。",
+        ));
+    }
+    Ok(())
+}
+
+fn run_new_finder_window_script() -> Result<(), AppError> {
+    autoreleasepool(|pool| {
+        let Some(class) = AnyClass::get(c"NSAppleScript") else {
+            return Err(AppError::new(
+                ErrorCode::DockOpenFailed,
+                "系统不支持执行访达打开指令。",
+            ));
+        };
+        let source = NSString::from_str(
+            "tell application id \"com.apple.finder\"\nmake new Finder window\nactivate\nend tell",
+        );
+        let allocated: Allocated<AnyObject> = unsafe { msg_send![class, alloc] };
+        let script: Option<Retained<AnyObject>> =
+            unsafe { msg_send![allocated, initWithSource: &*source] };
+        let Some(script) = script else {
+            return Err(AppError::new(
+                ErrorCode::DockOpenFailed,
+                "无法初始化访达打开指令。",
+            ));
+        };
+        let mut error_ptr: *mut NSDictionary<NSString, AnyObject> = std::ptr::null_mut();
+        let result: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*script, executeAndReturnError: &mut error_ptr] };
+        if result.is_some() {
+            return Ok(());
+        }
+        let error_dict = unsafe { error_ptr.as_ref() };
+        let error_number: Option<i64> = error_dict
+            .and_then(|dict| dict.objectForKey(ns_string!("NSAppleScriptErrorNumber")))
+            .and_then(|obj| {
+                let responds: bool =
+                    unsafe { msg_send![&*obj, respondsToSelector: sel!(integerValue)] };
+                responds.then(|| unsafe { msg_send![&*obj, integerValue] })
+            });
+        if error_number == Some(-1743) {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "系统未授权向访达发送「新建窗口」指令。请在「系统设置 → 隐私与安全性 → 自动化」中允许 Icon Manager 控制「访达」。",
+            ));
+        }
+        let detail = error_dict
+            .and_then(|dict| {
+                dict.objectForKey(ns_string!("NSAppleScriptErrorBriefMessage"))
+                    .or_else(|| dict.objectForKey(ns_string!("NSAppleScriptErrorMessage")))
+            })
+            .and_then(|obj| obj.downcast::<NSString>().ok())
+            .map(|message| unsafe { message.to_str(pool) }.to_string())
+            .filter(|message| !message.trim().is_empty());
+        Err(AppError::new(
+            ErrorCode::DockOpenFailed,
+            match detail {
+                Some(message) => format!("无法新建访达窗口：{message}"),
+                None => "无法新建访达窗口。".to_string(),
+            },
+        ))
+    })
+}
+
+#[tauri::command]
+pub async fn open_new_finder_window(app: AppHandle, app_id: String) -> Result<(), AppError> {
+    let config = IconStore::open_for_app(&app)?.load()?;
+    let entry = config
+        .apps
+        .iter()
+        .find(|item| item.id == app_id)
+        .ok_or_else(|| {
+            AppError::new(ErrorCode::TargetNotFound, "找不到这条管理记录，请重新添加应用。")
+        })?;
+    validate_finder_entry(entry)?;
+    saved_path(entry)?;
+    tauri::async_runtime::spawn_blocking(run_new_finder_window_script)
+        .await
+        .map_err(|error| {
+            AppError::new(ErrorCode::DockOpenFailed, format!("无法新建访达窗口：{error}"))
+        })?
 }
 
 fn attach_reopen_event(options: &NSWorkspaceOpenConfiguration, pid: i32) {
@@ -571,5 +664,42 @@ mod tests {
         assert!(!other_bundle_copy(target, id, [&same].into_iter()));
         assert!(other_bundle_copy(target, id, [&same, &other].into_iter()));
         assert!(!other_bundle_copy(target, None, [&other].into_iter()));
+    }
+
+    #[test]
+    fn validate_finder_entry_accepts_only_finder() {
+        let base = AppEntry {
+            id: "11111111-1111-4111-8111-111111111111".to_string(),
+            name: "Finder".to_string(),
+            bundle_id: Some(crate::catalog::FINDER_BUNDLE_ID.to_string()),
+            app_path: crate::catalog::FINDER_APP_PATH.to_string(),
+            is_self: false,
+            icons: Vec::new(),
+            selected_icon_id: None,
+            last_applied_icon_id: None,
+            last_applied_at: None,
+            last_applied_app_version: None,
+        };
+        assert!(validate_finder_entry(&base).is_ok());
+
+        let normal = AppEntry {
+            name: "Zed".to_string(),
+            bundle_id: Some("dev.zed.Zed".to_string()),
+            app_path: "/Applications/Zed.app".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            validate_finder_entry(&normal).unwrap_err().code,
+            ErrorCode::DockTargetInvalid
+        );
+
+        let self_entry = AppEntry {
+            is_self: true,
+            ..base
+        };
+        assert_eq!(
+            validate_finder_entry(&self_entry).unwrap_err().code,
+            ErrorCode::DockTargetInvalid
+        );
     }
 }

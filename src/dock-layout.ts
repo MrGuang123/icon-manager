@@ -213,36 +213,3 @@ export function placeOnRing(ids: readonly string[], draggedId: string, slot: num
   next.splice(index, 0, draggedId);
   return next;
 }
-
-/**
- * Relative offsets `(x0, y0)` at start and `(x1, y1)` at mid-arc so each ring slot
- * blooms outward from the center along a gentle ~18 deg spiral before settling at `(0, 0)`.
- */
-export function ringBloomOffsets(
-  point: RingPoint,
-  center: RingPoint,
-  swirlRad = -Math.PI / 10,
-): { x0: number; y0: number; x1: number; y1: number } {
-  const dx = point.x - center.x;
-  const dy = point.y - center.y;
-  if (dx === 0 && dy === 0) {
-    return { x0: 0, y0: 0, x1: 0, y1: 0 };
-  }
-  const cos0 = Math.cos(swirlRad);
-  const sin0 = Math.sin(swirlRad);
-  const startX = center.x + (dx * cos0 - dy * sin0) * 0.14;
-  const startY = center.y + (dx * sin0 + dy * cos0) * 0.14;
-
-  const midAngle = swirlRad * 0.42;
-  const cos1 = Math.cos(midAngle);
-  const sin1 = Math.sin(midAngle);
-  const midX = center.x + (dx * cos1 - dy * sin1) * 0.74;
-  const midY = center.y + (dx * sin1 + dy * cos1) * 0.74;
-
-  return {
-    x0: startX - point.x,
-    y0: startY - point.y,
-    x1: midX - point.x,
-    y1: midY - point.y,
-  };
-}
